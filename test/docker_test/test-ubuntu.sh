@@ -26,7 +26,14 @@ echo "export QORE_GID=999" >> ${ENV_FILE}
 export MAKE_JOBS=4
 
 # install SASL modules required for proton PLAIN authentication
-apt-get update -qq && apt-get install -y -qq libsasl2-modules > /dev/null 2>&1
+# A failure here must stop the job: without the modules the broker connection fails with "no worthy mechs" and
+# every test that connects fails one by one, hiding the cause.  (An "apt-get update && apt-get install" list skips the
+# install without failing the job when only the update fails, as it does when the network is unreachable.)
+if ! dpkg -s libsasl2-modules > /dev/null 2>&1; then
+    apt-get update -qq
+    apt-get install -y -qq libsasl2-modules
+fi
+dpkg -s libsasl2-modules > /dev/null
 
 # build module and install
 echo && echo "-- building module --"
