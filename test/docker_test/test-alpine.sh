@@ -28,7 +28,12 @@ export MAKE_JOBS=4
 # Install SASL runtime for proton PLAIN authentication.
 # cyrus-sasl-dev is in the deps image (so proton is built with SASL support);
 # we need the runtime library here.
-apk add --no-cache cyrus-sasl 2>/dev/null || true
+# A failure must stop the job: without the runtime the broker connection fails with "no worthy mechs" and every test
+# that connects fails one by one, hiding the cause.
+if ! apk info -e cyrus-sasl > /dev/null 2>&1; then
+    apk add --no-cache cyrus-sasl
+fi
+apk info -e cyrus-sasl > /dev/null
 
 # build module and install
 echo && echo "-- building module --"
