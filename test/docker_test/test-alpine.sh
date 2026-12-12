@@ -46,6 +46,9 @@ make install
 # Verify that source-owned provider presentation catalogs match this checkout.
 ${MODULE_SRC_DIR}/test/docker_test/check-i18n.sh
 
+# Verify Doxygen input validation (qore#9304)
+python3 -I "${MODULE_SRC_DIR}/test/test_check_dox_inputs.py" -v
+
 # create and start Artemis broker instance (Artemis pre-installed in deps image)
 echo && echo "-- starting Artemis broker --"
 ${ARTEMIS_HOME}/bin/artemis create /tmp/amqp-broker \
