@@ -142,6 +142,11 @@ class ConnectionAddressesTest inherits QUnit::Test {
                 k + "_option": "none", k + "_option_login": True, k + "_wrong": "AMQP-CONNECTION-ERROR",
             };
         }
+        expected += {
+            "mixed_case_tls": "none",
+            "mixed_case_rejects_plain": "AMQP-CONNECTION-ERROR",
+            "invalid_scheme": "AMQP-CONNECTION-ERROR",
+        };
         check("tls", "good.test=127.0.0.1;wrong.test=127.0.0.1", expected, NOTHING,
             sprintf("%s/cert.pem %s/key.pem", dir.path, dir.path));
     }

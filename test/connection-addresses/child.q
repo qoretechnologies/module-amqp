@@ -545,6 +545,25 @@ hash<auto> sub run_case(string name) {
                 rv{k + "_wrong"} = try_connect(sm, "amqps://wrong.test:" + p.port, ssl).err;
                 p.stop();
             }
+            # Mixed-case amqpS:// negotiates TLS (connects to TLS peer, fails against plaintext peer),
+            # and invalid schemes such as amqpx:// are rejected at construction
+            {
+                hash<auto> ssl = {"ssl": <AmqpSslOptions>{"ca_cert": cert}};
+                Peer ptls("127.0.0.1", 0, cert, key, True);
+                on_exit ptls.stop();
+                Peer pplain("127.0.0.1");
+                on_exit pplain.stop();
+                hash<auto> rt = try_connect(policy("127.0.0.3/32"),
+                    sprintf("amqpS://us%%40er:pa%%2Fss@good.test:%d", ptls.port), ssl);
+                rv.mixed_case_tls = rt.err;
+                if (rt.c) {
+                    rt.c.close();
+                }
+                rv.mixed_case_rejects_plain = try_connect(policy("127.0.0.3/32"),
+                    sprintf("amqpS://us%%40er:pa%%2Fss@good.test:%d", pplain.port), ssl).err;
+                rv.invalid_scheme = try_connect(policy("127.0.0.3/32"),
+                    sprintf("amqpx://us%%40er:pa%%2Fss@good.test:%d", ptls.port), ssl).err;
+            }
             return rv;
         }
     }
