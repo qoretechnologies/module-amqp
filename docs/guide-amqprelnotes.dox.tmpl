@@ -25,6 +25,11 @@
         \c sasl option hash
       - an empty port (\c amqp://host: or \c amqps://[::1]:) continues to use the default port for the scheme
         (\c 5672 for \c amqp, \c 5671 for \c amqps)
+    - fixed a hang in @ref Qore::Amqp::AmqpConnection::close() "AmqpConnection::close()" and the
+      @ref Qore::Amqp::AmqpConnection "AmqpConnection" destructor when closing or destroying a
+      lost, reconnecting, or connecting connection, and fixed a process abort when calling
+      @ref Qore::Amqp::AmqpConnection::connect() "AmqpConnection::connect()" again after a connection loss
+      (<a href="https://github.com/qoretechnologies/qore/issues/9873">qore#9873</a>)
 
     @section amqp_v1_0 amqp Module Version 1.0
     - initial release

@@ -42,6 +42,7 @@
 #include <proton/message.h>
 
 #include <algorithm>
+#include <cassert>
 #include <chrono>
 #include <cstring>
 #include <sstream>
@@ -276,17 +277,37 @@ void QoreAmqpConnection::Handler::on_container_startImpl(proton::container& c) {
         }
     }
 
-    c.connect(conn_.parsed_url_.connect_url, co);
+    {
+        std::lock_guard<std::mutex> lock(conn_.wq_mutex_);
+        if (conn_.closing_.load()) {
+            c.stop();
+            return;
+        }
+        conn_.connection_ = c.connect(conn_.parsed_url_.connect_url, co);
+        conn_.conn_wq_ = &conn_.connection_.work_queue();
+    }
 }
 
 void QoreAmqpConnection::Handler::on_connection_openImpl(proton::connection& c) {
     bool is_reconnect = conn_.was_connected_;
     {
         std::lock_guard<std::mutex> lock(conn_.wq_mutex_);
-        conn_.connection_ = c;
-        conn_.work_queue_ = &c.work_queue();
+        if (conn_.closing_.load()) {
+            conn_.work_queue_ = nullptr;
+            conn_.transport_live_ = false;
+            conn_.connected_ = false;
+        } else {
+            conn_.connection_ = c;
+            conn_.work_queue_ = &c.work_queue();
+            conn_.conn_wq_ = &c.work_queue();
+            conn_.transport_live_ = true;
+            conn_.connected_ = true;
+        }
     }
-    conn_.connected_ = true;
+    if (conn_.closing_.load()) {
+        c.close();
+        return;
+    }
     conn_.was_connected_ = true;
     auto now = std::chrono::system_clock::now();
     conn_.connected_since_epoch_us_ = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -350,13 +371,14 @@ void QoreAmqpConnection::Handler::on_connection_openImpl(proton::connection& c) 
 }
 
 void QoreAmqpConnection::Handler::on_connection_closeImpl(proton::connection& c) {
-    conn_.connected_ = false;
-    conn_.connected_since_epoch_us_ = 0;
-    conn_.pushEvent("amqp-disconnected");
     {
         std::lock_guard<std::mutex> lock(conn_.wq_mutex_);
         conn_.work_queue_ = nullptr;
+        conn_.transport_live_ = false;
+        conn_.connected_ = false;
     }
+    conn_.connected_since_epoch_us_ = 0;
+    conn_.pushEvent("amqp-disconnected");
 
     // Wake up any waiting receivers
     {
@@ -372,6 +394,11 @@ void QoreAmqpConnection::Handler::on_connection_closeImpl(proton::connection& c)
     {
         std::lock_guard<std::mutex> lock(conn_.connect_mutex_);
         conn_.connect_cv_.broadcast();
+    }
+    // Wake up receiver-attach waiters
+    {
+        std::lock_guard<std::mutex> lock(conn_.attach_mutex_);
+        conn_.attach_cv_.broadcast();
     }
 }
 
@@ -393,6 +420,10 @@ void QoreAmqpConnection::Handler::on_connection_errorImpl(proton::connection& c)
     {
         std::lock_guard<std::mutex> lock(conn_.send_mutex_);
         conn_.send_cv_.broadcast();
+    }
+    {
+        std::lock_guard<std::mutex> lock(conn_.attach_mutex_);
+        conn_.attach_cv_.broadcast();
     }
 }
 
@@ -608,9 +639,34 @@ void QoreAmqpConnection::Handler::on_tracker_settleImpl(proton::tracker& t) {
     }
 }
 
-void QoreAmqpConnection::Handler::on_transport_errorImpl(proton::transport& t) {
-    std::string err = t.error().what();
+void QoreAmqpConnection::Handler::on_transport_closeImpl(proton::transport& t) {
+    std::lock_guard<std::mutex> lock(conn_.wq_mutex_);
+    conn_.work_queue_ = nullptr;
+    conn_.conn_wq_ = nullptr;
+    conn_.transport_live_ = false;
     conn_.connected_ = false;
+}
+
+void QoreAmqpConnection::Handler::on_transport_errorImpl(proton::transport& t) {
+    bool is_closing = false;
+    {
+        std::lock_guard<std::mutex> lock(conn_.wq_mutex_);
+        conn_.work_queue_ = nullptr;
+        conn_.conn_wq_ = nullptr;
+        conn_.transport_live_ = false;
+        conn_.connected_ = false;
+        is_closing = conn_.closing_.load();
+    }
+    if (is_closing) {
+        try {
+            t.connection().close();
+        } catch (...) {}
+        try {
+            t.connection().container().stop();
+        } catch (...) {}
+        return;
+    }
+    std::string err = t.error().what();
     conn_.pushEvent("amqp-error", err);
 
     {
@@ -627,6 +683,10 @@ void QoreAmqpConnection::Handler::on_transport_errorImpl(proton::transport& t) {
     {
         std::lock_guard<std::mutex> lock(conn_.send_mutex_);
         conn_.send_cv_.broadcast();
+    }
+    {
+        std::lock_guard<std::mutex> lock(conn_.attach_mutex_);
+        conn_.attach_cv_.broadcast();
     }
 }
 
@@ -825,46 +885,256 @@ QoreAmqpConnection::QoreAmqpConnection(const QoreHashNode* options, ExceptionSin
 }
 
 QoreAmqpConnection::~QoreAmqpConnection() {
-    // Ensure the container thread is stopped
-    closing_ = true;
-#ifdef DEBUG
-    debugReleaseEventThread();
-#endif
+    std::unique_lock<std::mutex> lk(lifecycle_mutex_);
+    assert(event_thread_id_ == std::thread::id() || event_thread_id_ != std::this_thread::get_id());
+    stopAndJoinLocked(lk, /*graceful_close=*/true, nullptr);
+}
+
+void QoreAmqpConnection::wakeAllWaiters(const char* connect_err) {
     {
-        std::lock_guard<std::mutex> lock(wq_mutex_);
-        if (connected_ && work_queue_) {
-            try {
-                work_queue_->add([this]() {
-                    connection_.close();
-                });
-            } catch (...) {
-                // Ignore errors during cleanup
-            }
+        std::lock_guard<std::mutex> lock(connect_mutex_);
+        if (connect_err && connect_error_.empty()) {
+            connect_error_ = connect_err;
         }
+        connect_cv_.broadcast();
     }
-    if (container_thread_.joinable()) {
-        container_thread_.join();
+    {
+        std::lock_guard<std::mutex> lock(recv_mutex_);
+        recv_cv_.broadcast();
+    }
+    {
+        std::lock_guard<std::mutex> lock(send_mutex_);
+        send_cv_.broadcast();
+    }
+    {
+        std::lock_guard<std::mutex> lock(attach_mutex_);
+        attach_cv_.broadcast();
+    }
+    {
+        std::lock_guard<std::mutex> lock(txn_mutex_);
+        txn_cv_.broadcast();
     }
 }
 
-void QoreAmqpConnection::connect(ExceptionSink* xsink) {
-    if (connected_) {
+void QoreAmqpConnection::stopAndJoinLocked(std::unique_lock<std::mutex>& lk, bool graceful_close,
+        ExceptionSink* xsink) {
+    // If called from a callback running on the Proton event loop's own thread,
+    // never join container_thread_ or destroy container_ (which is on our call stack).
+    // Stop the loop immediately so run() unwinds; a subsequent close(), connect(),
+    // or ~QoreAmqpConnection() on another thread joins the thread and resets container_.
+    if (event_thread_id_ != std::thread::id() && event_thread_id_ == std::this_thread::get_id()) {
+        proton::container* cont = container_.get();
+        lk.unlock();
+
+        {
+            std::lock_guard<std::mutex> wqlk(wq_mutex_);
+            closing_ = true;
+            work_queue_ = nullptr;
+            conn_wq_ = nullptr;
+            transport_live_ = false;
+            connected_ = false;
+        }
+        wakeAllWaiters("connection closed");
+        try {
+            if (connection_) {
+                connection_.close();
+            }
+        } catch (...) {}
+        if (cont) {
+            try {
+                cont->stop();
+            } catch (...) {}
+        }
+
+        lk.lock();
         return;
     }
 
+    // If another thread is already stopping/joining the container, wait until it finishes
+    if (stopping_) {
+        closing_ = true;
+        if (xsink) {
+            waitWithCancel(lk, lifecycle_cv_, [this]() { return !stopping_; },
+                -1, "AmqpConnection::close", xsink);
+        } else {
+            while (stopping_) {
+                lifecycle_cv_.wait(lk.mutex()->native_handle());
+            }
+        }
+        return;
+    }
+
+    // No container or event thread exists; if connect() is in pre-container setup,
+    // keep closing_ set so it aborts before spawning a new loop.
+    if (!container_thread_.joinable() && !container_) {
+        connected_ = false;
+        if (connecting_) {
+            closing_ = true;
+            lk.unlock();
+            wakeAllWaiters("connection closed");
+            lk.lock();
+        } else {
+            closing_ = false;
+        }
+        return;
+    }
+
+    stopping_ = true;
+    std::thread th = std::move(container_thread_);
+    proton::container* cont = container_.get();
+    lk.unlock();
+
+#ifdef DEBUG
+    // the event thread must not be held when it has to stop
+    debugReleaseEventThread();
+#endif
+
+    // Decide shutdown strategy atomically under wq_mutex_:
+    // 1. Live connected session with graceful_close: queue connection_.close() on the FIFO work_queue_
+    //    WITHOUT calling cont->stop(), so pending dispositions (e.g. accept()) and the AMQP close frame
+    //    flush cleanly before run() exits. If the transport fails mid-close, on_transport_errorImpl()
+    //    sees closing_ == true and stops the container.
+    // 2. Non-live (connecting / half-open / non-graceful) while a Proton connection work queue exists:
+    //    schedule connection_.close() + container_->stop() on conn_wq_ so stop() runs on the event loop
+    //    after on_container_start() finishes (avoiding Proton's pn_connection leak when stop() races
+    //    with container::connect()).
+    // 3. No connection created yet (or transport already gone / work_queue rejected): call cont->stop()
+    //    directly; since closing_ is already true under wq_mutex_, on_container_startImpl() will not
+    //    call c.connect() if it has not run yet.
+    bool handled_on_event_loop = false;
+    {
+        std::lock_guard<std::mutex> wqlk(wq_mutex_);
+        closing_ = true;
+        bool live = transport_live_ && (work_queue_ != nullptr);
+        proton::work_queue* live_wq = work_queue_;
+        proton::work_queue* start_wq = conn_wq_;
+        work_queue_ = nullptr;
+        transport_live_ = false;
+        connected_ = false;
+
+        if (graceful_close && live && live_wq) {
+            try {
+                handled_on_event_loop = live_wq->add([this]() {
+                    try {
+                        if (connection_) {
+                            connection_.close();
+                        } else if (container_) {
+                            container_->stop();
+                        }
+                    } catch (...) {
+                        try {
+                            if (container_) {
+                                container_->stop();
+                            }
+                        } catch (...) {}
+                    }
+                });
+            } catch (const std::exception& e) {
+                handled_on_event_loop = false;
+                if (xsink && !*xsink) {
+                    xsink->raiseException("AMQP-CONNECTION-ERROR",
+                        "error closing connection: %s", e.what());
+                }
+            } catch (...) {
+                handled_on_event_loop = false;
+            }
+        }
+
+        if (!handled_on_event_loop && start_wq) {
+            try {
+                handled_on_event_loop = start_wq->add([this]() {
+                    try {
+                        if (connection_) {
+                            connection_.close();
+                        }
+                    } catch (...) {}
+                    try {
+                        if (container_) {
+                            container_->stop();
+                        }
+                    } catch (...) {}
+                });
+            } catch (...) {
+                handled_on_event_loop = false;
+            }
+        }
+    }
+
+    wakeAllWaiters("connection closed");
+
+    if (!handled_on_event_loop && cont) {
+        try {
+            cont->stop();
+        } catch (const std::exception& e) {
+            if (xsink && !*xsink) {
+                xsink->raiseException("AMQP-CONNECTION-ERROR",
+                    "error closing connection: %s", e.what());
+            }
+        } catch (...) {}
+    }
+
+    if (th.joinable()) {
+        th.join();
+    }
+
+    // The event thread has ended: safe to release Proton objects and clear state
+    clearLinks();
+
+    lk.lock();
+    container_.reset();
+    event_thread_id_ = std::thread::id();
+    connected_ = false;
+    connected_since_epoch_us_ = 0;
+    if (!connecting_) {
+        closing_ = false;
+    }
+    stopping_ = false;
+    lifecycle_cv_.broadcast();
+}
+
+void QoreAmqpConnection::connect(ExceptionSink* xsink) {
     // Check cooperative cancellation before network I/O
     if (qore_check_cancel(xsink, "AmqpConnection::connect")) {
         return;
     }
 
+    {
+        std::unique_lock<std::mutex> lk(lifecycle_mutex_);
+        if (!waitWithCancel(lk, lifecycle_cv_, [this]() { return !stopping_ && !connecting_; },
+                -1, "AmqpConnection::connect", xsink)) {
+            return;
+        }
+        if (connected_.load()) {
+            return;
+        }
+        // Clean up any leftover container/thread from a lost, reconnecting, or closed-on-event-thread connection
+        if (container_thread_.joinable() || container_) {
+            stopAndJoinLocked(lk, /*graceful_close=*/false, nullptr);
+        }
+        if (qore_check_cancel(xsink, "AmqpConnection::connect")) {
+            return;
+        }
+        connecting_ = true;
+        closing_ = false;
+    }
+
+    auto clear_connecting = [this]() {
+        std::lock_guard<std::mutex> lk(lifecycle_mutex_);
+        connecting_ = false;
+        closing_ = false;
+        lifecycle_cv_.broadcast();
+    };
+
     // Check network security access
     if (!checkNetworkAccess(xsink)) {
+        clear_connecting();
         return;
     }
 
     // Check certificate files in the caller's sandbox before the background thread reads them.
     if (parsed_url_.tls) {
         if (ssl_client_cert_.empty() != ssl_client_key_.empty()) {
+            clear_connecting();
             xsink->raiseException("AMQP-CONNECTION-ERROR",
                 "TLS client_cert and client_key must be supplied together");
             return;
@@ -875,119 +1145,117 @@ void QoreAmqpConnection::connect(ExceptionSink* xsink) {
         if (smh) {
             for (const auto* path : {&ssl_ca_cert_, &ssl_client_cert_, &ssl_client_key_}) {
                 if (!path->empty() && !smh->checkFilesystemAccess(path->c_str(), QSEC_READ, xsink)) {
+                    clear_connecting();
                     return;
                 }
             }
         }
     }
 
-    // Create and start the container in a background thread
-    try {
-        container_ = std::make_unique<proton::container>(handler_);
-    } catch (const std::exception& e) {
-        xsink->raiseException("AMQP-CONNECTION-ERROR",
-            "failed to create AMQP container: %s", e.what());
-        return;
-    }
-
-    std::unique_lock<std::mutex> lock(connect_mutex_);
-    connect_error_.clear();
-
-    container_thread_ = std::thread([this]() {
-        try {
-            container_->run();
-        } catch (const std::exception& e) {
-            std::lock_guard<std::mutex> lock(connect_mutex_);
-            if (connect_error_.empty()) {
-                connect_error_ = e.what();
-            }
-            connected_ = false;
-            connect_cv_.broadcast();
+    {
+        std::unique_lock<std::mutex> lk(lifecycle_mutex_);
+        if (closing_.load()) {
+            connecting_ = false;
+            closing_ = false;
+            lifecycle_cv_.broadcast();
+            xsink->raiseException("AMQP-CONNECTION-ERROR", "connection closed while connecting");
+            return;
         }
-    });
+
+        // Create and start the container in a background thread
+        try {
+            container_ = std::make_unique<proton::container>(handler_);
+        } catch (const std::exception& e) {
+            connecting_ = false;
+            closing_ = false;
+            lifecycle_cv_.broadcast();
+            xsink->raiseException("AMQP-CONNECTION-ERROR",
+                "failed to create AMQP container: %s", e.what());
+            return;
+        }
+
+        {
+            std::lock_guard<std::mutex> cl(connect_mutex_);
+            connect_error_.clear();
+        }
+
+        try {
+            container_thread_ = std::thread([this]() {
+                // Establish happens-before with event_thread_id_ and container_ initialization
+                {
+                    std::lock_guard<std::mutex> barrier(lifecycle_mutex_);
+                }
+                try {
+                    container_->run();
+                } catch (const std::exception& e) {
+                    std::lock_guard<std::mutex> lock(connect_mutex_);
+                    if (connect_error_.empty()) {
+                        connect_error_ = e.what();
+                    }
+                    connected_ = false;
+                    connect_cv_.broadcast();
+                }
+                {
+                    std::lock_guard<std::mutex> lock(connect_mutex_);
+                    if (!connected_.load() && connect_error_.empty()) {
+                        connect_error_ = "connection closed";
+                    }
+                    connect_cv_.broadcast();
+                }
+            });
+        } catch (const std::exception& e) {
+            container_.reset();
+            connecting_ = false;
+            closing_ = false;
+            lifecycle_cv_.broadcast();
+            xsink->raiseException("AMQP-CONNECTION-ERROR",
+                "failed to start AMQP event thread: %s", e.what());
+            return;
+        }
+        event_thread_id_ = container_thread_.get_id();
+    }
 
     // Wait for connection with cooperative cancellation (30s timeout)
+    std::unique_lock<std::mutex> lock(connect_mutex_);
     bool completed = waitWithCancel(lock, connect_cv_, [this]() {
-        return connected_.load() || !connect_error_.empty();
+        return connected_.load() || !connect_error_.empty() || closing_.load();
     }, 30000, "AmqpConnection::connect", xsink);
 
-    if (*xsink) {
-        // Cancelled — clean up
-        lock.unlock();
-        if (container_thread_.joinable()) {
-            try {
-                container_->stop();
-            } catch (...) {}
-            container_thread_.join();
+    bool was_closing = closing_.load();
+    std::string err = connect_error_;
+    bool is_conn = connected_.load();
+    lock.unlock();
+
+    if (*xsink || !completed || was_closing || !err.empty() || !is_conn) {
+        if (!*xsink) {
+            if (was_closing) {
+                xsink->raiseException("AMQP-CONNECTION-ERROR", "connection closed while connecting");
+            } else if (!completed) {
+                xsink->raiseException("AMQP-CONNECTION-ERROR", "connection timed out after 30 seconds");
+            } else if (!err.empty()) {
+                xsink->raiseException("AMQP-CONNECTION-ERROR", "failed to connect: %s", err.c_str());
+            } else {
+                xsink->raiseException("AMQP-CONNECTION-ERROR", "failed to connect");
+            }
         }
-        container_.reset();
+        std::unique_lock<std::mutex> lk(lifecycle_mutex_);
+        stopAndJoinLocked(lk, /*graceful_close=*/false, nullptr);
+        connecting_ = false;
+        closing_ = false;
+        lifecycle_cv_.broadcast();
         return;
     }
 
-    if (!completed) {
-        lock.unlock();
-        xsink->raiseException("AMQP-CONNECTION-ERROR",
-            "connection timed out after 30 seconds");
-        if (container_thread_.joinable()) {
-            try {
-                container_->stop();
-            } catch (...) {}
-            container_thread_.join();
-        }
-        container_.reset();
-        return;
-    }
-
-    if (!connect_error_.empty()) {
-        std::string err = connect_error_;
-        lock.unlock();
-        xsink->raiseException("AMQP-CONNECTION-ERROR", "failed to connect: %s",
-            err.c_str());
-        // Clean up the thread
-        if (container_thread_.joinable()) {
-            try {
-                container_->stop();
-            } catch (...) {}
-            container_thread_.join();
-        }
-        container_.reset();
+    {
+        std::lock_guard<std::mutex> lk(lifecycle_mutex_);
+        connecting_ = false;
+        lifecycle_cv_.broadcast();
     }
 }
 
 void QoreAmqpConnection::close(ExceptionSink* xsink) {
-    if (!connected_) {
-        return;
-    }
-
-    closing_ = true;
-#ifdef DEBUG
-    // the event thread must not be held when it has to close the connection
-    debugReleaseEventThread();
-#endif
-
-    {
-        std::lock_guard<std::mutex> lock(wq_mutex_);
-        if (work_queue_) {
-            try {
-                work_queue_->add([this]() {
-                    connection_.close();
-                });
-            } catch (const std::exception& e) {
-                xsink->raiseException("AMQP-CONNECTION-ERROR",
-                    "error closing connection: %s", e.what());
-            }
-        }
-    }
-
-    // Wait for the container thread to finish
-    if (container_thread_.joinable()) {
-        container_thread_.join();
-    }
-    // the event thread has ended: the Proton objects of the connection can be released here
-    clearLinks();
-    container_.reset();
-    connected_ = false;
-    closing_ = false;
+    std::unique_lock<std::mutex> lk(lifecycle_mutex_);
+    stopAndJoinLocked(lk, /*graceful_close=*/true, xsink);
 }
 
 void QoreAmqpConnection::clearLinks() {
@@ -1018,7 +1286,15 @@ void QoreAmqpConnection::clearLinks() {
         std::lock_guard<std::mutex> lock(attach_mutex_);
         attached_receivers_.clear();
     }
+    {
+        std::lock_guard<std::mutex> lock(wq_mutex_);
+        work_queue_ = nullptr;
+        conn_wq_ = nullptr;
+        transport_live_ = false;
+    }
     // the registry is kept: the links are created again when the connection is opened again
+    connection_ = proton::connection();
+    was_connected_ = false;
     cached_session_ = nullptr;
     txn_coordinator_link_ = nullptr;
 }
@@ -1272,10 +1548,11 @@ QoreStringNode* QoreAmqpConnection::createReceiver(const char* address, const Qo
     // default) the broker creates the subscription queue on attach, so a
     // sender on another connection that publishes before this point will
     // have its message dropped.
+    bool attached = false;
     {
         std::unique_lock<std::mutex> lock(attach_mutex_);
         if (!waitWithCancel(lock, attach_cv_,
-                [&]() { return attached_receivers_.count(name) > 0; },
+                [&]() { return attached_receivers_.count(name) > 0 || !connected_.load() || closing_.load(); },
                 30000, "AmqpConnection::createReceiver", xsink)) {
             lock.unlock();
             // the receiver is not returned, so it is closed
@@ -1287,6 +1564,14 @@ QoreStringNode* QoreAmqpConnection::createReceiver(const char* address, const Qo
             }
             return nullptr;
         }
+        attached = attached_receivers_.count(name) > 0;
+    }
+    if (!attached) {
+        scheduleRelease(state);
+        xsink->raiseException("AMQP-CONNECTION-ERROR",
+            "connection closed while waiting for broker to attach receiver for '%s'",
+            address);
+        return nullptr;
     }
 
     return new QoreStringNode(name);
@@ -2521,10 +2806,11 @@ QoreStringNode* QoreAmqpConnection::createDurableReceiver(const char* address,
 
     // Wait for the broker to confirm the link attach (see createReceiver()
     // for the rationale).
+    bool attached = false;
     {
         std::unique_lock<std::mutex> lock(attach_mutex_);
         if (!waitWithCancel(lock, attach_cv_,
-                [&]() { return attached_receivers_.count(name) > 0; },
+                [&]() { return attached_receivers_.count(name) > 0 || !connected_.load() || closing_.load(); },
                 30000, "AmqpConnection::createDurableReceiver", xsink)) {
             lock.unlock();
             // the receiver is not returned, so it is closed
@@ -2537,6 +2823,15 @@ QoreStringNode* QoreAmqpConnection::createDurableReceiver(const char* address,
             }
             return nullptr;
         }
+        attached = attached_receivers_.count(name) > 0;
+    }
+    if (!attached) {
+        scheduleRelease(state);
+        xsink->raiseException("AMQP-CONNECTION-ERROR",
+            "connection closed while waiting for broker to attach durable receiver "
+            "for '%s' with subscription '%s'",
+            address, subscription_name);
+        return nullptr;
     }
 
     return new QoreStringNode(name);
@@ -2900,10 +3195,11 @@ QoreHashNode* QoreAmqpConnection::getStatistics(ExceptionSink* xsink) {
             static_cast<int64>(sender_names_.size() + receiver_names_.size()), xsink);
     }
 
-    if (connected_since_epoch_us_ > 0) {
+    int64 since = connected_since_epoch_us_.load();
+    if (since > 0) {
         stats->setKeyValue("connected_since",
-            DateTimeNode::makeAbsolute(0, connected_since_epoch_us_ / 1000000,
-                static_cast<int>(connected_since_epoch_us_ % 1000000)),
+            DateTimeNode::makeAbsolute(0, since / 1000000,
+                static_cast<int>(since % 1000000)),
             xsink);
     }
 
@@ -3026,5 +3322,23 @@ void QoreAmqpConnection::debugReleaseEventThread() {
         debug_release_ = true;
         debug_cv_.notify_all();
     }
+}
+
+void QoreAmqpConnection::debugCloseOnEventThread(ExceptionSink* xsink) {
+    std::mutex m;
+    std::condition_variable cv;
+    bool ran = false;
+    if (!scheduleWork([this, &m, &cv, &ran]() {
+            close(nullptr);
+            {
+                std::lock_guard<std::mutex> lk(m);
+                ran = true;
+            }
+            cv.notify_one();
+        }, xsink)) {
+        return;
+    }
+    std::unique_lock<std::mutex> lk(m);
+    cv.wait(lk, [&ran]() { return ran; });
 }
 #endif
