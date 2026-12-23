@@ -126,6 +126,8 @@ class ConnectionAddressesTest inherits QUnit::Test {
     testNoSandbox() {
         check("no-sandbox", "pair.test=127.0.0.2,127.0.0.3",
             {"err": "none", "reconnected": True, "hits": 2, "name": True}, 2);
+        check("policy-then-plain", Change,
+            {"err": "none", "denied": True, "err2": "AMQP-CONNECTION-ERROR", "fast": True, "saw_err": True});
     }
 
     testTls() {

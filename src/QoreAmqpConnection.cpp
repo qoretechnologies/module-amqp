@@ -269,6 +269,14 @@ void QoreAmqpConnection::Handler::on_container_startImpl(proton::container& c) {
         }
     }
 
+    conn_.sandbox_initial_done_ = false;
+    conn_.sandbox_initial_attempts_ = 0;
+    conn_.sandbox_reconnect_idx_ = 0;
+    conn_.reconnect_denied_ = false;
+    conn_.sandbox_closed_ = false;
+    conn_.disconnected_event_pushed_ = false;
+    conn_.last_transport_error_.clear();
+
     std::string target_url;
     if (conn_.connect_sandbox_) {
         // Under a governing sandbox policy, Proton must NEVER receive a hostname: fail closed if
@@ -286,13 +294,6 @@ void QoreAmqpConnection::Handler::on_container_startImpl(proton::container& c) {
             c.stop();
             return;
         }
-        conn_.sandbox_initial_done_ = false;
-        conn_.sandbox_initial_attempts_ = 0;
-        conn_.sandbox_reconnect_idx_ = 0;
-        conn_.reconnect_denied_ = false;
-        conn_.sandbox_closed_ = false;
-        conn_.disconnected_event_pushed_ = false;
-        conn_.last_transport_error_.clear();
 
         target_url = conn_.initial_connect_urls_[0];
         if (conn_.reconnect_) {
@@ -741,8 +742,9 @@ void QoreAmqpConnection::Handler::on_transport_errorImpl(proton::transport& t) {
         conn_.last_transport_error_ = err;
         conn_.pushEvent("amqp-error", err);
 
-        // Wake waiting receivers, senders, link-attach, and transaction callers immediately
-        // before any blocking hostname lookup or policy check on reconnect
+        // Wake waiting receivers, senders, and link-attach callers immediately before any
+        // blocking hostname lookup or policy check on reconnect (transaction callers wait on
+        // txn_coordinator_ready_ / txn_error_ and are woken separately)
         {
             std::lock_guard<std::mutex> lock(conn_.recv_mutex_);
             conn_.recv_cv_.broadcast();
@@ -1389,6 +1391,8 @@ void QoreAmqpConnection::connect(ExceptionSink* xsink) {
         }
         container_thread_registered_ = false;
         reconnect_denied_ = false;
+        sandbox_closed_ = false;
+        disconnected_event_pushed_ = false;
         sandbox_initial_done_ = false;
         sandbox_initial_attempts_ = 0;
         sandbox_reconnect_idx_ = 0;

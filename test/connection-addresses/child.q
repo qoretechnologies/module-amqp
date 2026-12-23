@@ -519,6 +519,42 @@ hash<auto> sub run_case(string name) {
             r.c.close();
             return {"err": r.err, "reconnected": ok, "hits": p.hits(), "name": p.got(binary("pair.test"))};
         }
+        # loss under a policy, then connect() without one to a closed port fails at once with amqp-error
+        case "policy-then-plain": {
+            Peer p("127.0.0.1");
+            int port = p.port;
+            AmqpConnection c(cast<hash<AmqpConnectionOptions>>({
+                "url": "amqp://change.test:" + port,
+                "reconnect": True,
+                "max_reconnect_attempts": 100,
+                "reconnect_delay_ms": 500,
+            }));
+            in_sandbox(policy("127.0.0.3/32"), sub () { c.connect(); });
+            p.drop();
+            bool denied = wait_for(c, \ev, bool sub (list<auto> e) {
+                return has(e, "amqp-error", "NETWORK-ACCESS-DENIED");
+            });
+            p.stop();
+            c.getConnectionEvents();
+            date t0 = now_us();
+            string err2 = "none";
+            try {
+                c.connect();
+            } catch (hash<ExceptionInfo> ex) {
+                err2 = ex.err;
+            }
+            int elapsed_ms = (now_us() - t0).durationMilliseconds();
+            list<auto> ev2 = c.getConnectionEvents();
+            bool saw_err = has(ev2, "amqp-error");
+            c.close();
+            return {
+                "err": "none",
+                "denied": denied,
+                "err2": err2,
+                "fast": elapsed_ms < 5000,
+                "saw_err": saw_err,
+            };
+        }
         # TLS: the certificate is for good.test; the user name and password of the URL are sent as without a sandbox
         case "tls": {
             hash<auto> rv;

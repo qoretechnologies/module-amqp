@@ -329,7 +329,7 @@ hash<auto> sub tryConnect(string url, *hash<AmqpSslOptions> ssl) {
     }
 
     testMissingSchemeAndInvalidPrefix() {
-        # Allow localhost (127.0.0.1 + ::1) so the old parseUrl fallback to localhost:5672 would PASS the sandbox!
+        # Allow localhost (127.0.0.1 + ::1) so a fallback to localhost:5672 would be allowed by the policy
         Program p = makeSandboxedProgram(makeAllowAAndLocalhost());
 
         list<string> urls = (
@@ -983,14 +983,14 @@ AmqpConnection sub connectWithReconnect(string url, int max_attempts, *hash<Amqp
         string tmpdir = tmp_location() + DirSep + sprintf("amqp-multiip-%d-%s", getpid(), get_random_bytes(4).toHex());
         mkdir(tmpdir, 0700);
         on_exit {
-            foreach string f in ("shim.c", "shim.so", "child.q", "rebind_count.txt", "shift_state.txt") {
+            foreach string f in ("shim.c", "shim.so", "child.q", "changed_count.txt", "shift_state.txt") {
                 try { unlink(tmpdir + DirSep + f); } catch () {}
             }
             try { rmdir(tmpdir); } catch () {}
         }
 
         # Compile an LD_PRELOAD getaddrinfo() shim for four synthetic test hostnames:
-        #   rebind.test -> lookup 1: [127.0.0.1, 127.0.0.2], lookup 2+: [127.0.0.3] (tracks lookup count in file)
+        #   changed.test -> lookup 1: [127.0.0.1, 127.0.0.2], lookup 2+: [127.0.0.3] (tracks lookup count in file)
         #   two.test    -> [127.0.0.2, 127.0.0.3]
         #   shift.test  -> [127.0.0.2] while shift_state.txt != "2", else [127.0.0.3]
         #   scoped.test -> [fe80::1%1] (link-local with scope_id=1 so getnameinfo includes '%')
@@ -1006,10 +1006,10 @@ AmqpConnection sub connectWithReconnect(string url, int max_attempts, *hash<Amqp
 #include <sys/socket.h>
 #include <stdatomic.h>
 
-static atomic_int rebind_lookups = 0;
+static atomic_int changed_lookups = 0;
 
-static void record_rebind_lookup(int k) {
-    const char* p = getenv("AMQP_REBIND_COUNT_FILE");
+static void record_changed_lookup(int k) {
+    const char* p = getenv("AMQP_CHANGED_COUNT_FILE");
     if (!p || !*p) return;
     FILE* f = fopen(p, "w");
     if (f) { fprintf(f, "%d\n", k); fclose(f); }
@@ -1020,9 +1020,9 @@ int getaddrinfo(const char* h, const char* s, const struct addrinfo* hi, struct 
     if (!orig) orig = dlsym(RTLD_NEXT, "getaddrinfo");
     if (!h) return orig(h, s, hi, r);
 
-    if (strcmp(h, "rebind.test") == 0) {
-        int k = ++rebind_lookups;
-        record_rebind_lookup(k);
+    if (strcmp(h, "changed.test") == 0) {
+        int k = ++changed_lookups;
+        record_changed_lookup(k);
         if (k > 1) return orig("127.0.0.3", s, hi, r);
         struct addrinfo *a = NULL, *b = NULL, *e = NULL;
         int rc = orig("127.0.0.1", s, hi, &a);
@@ -1145,8 +1145,8 @@ Program sub makeP(SandboxManager sm) {
 }
 
 string mode = ARGV[0];
-if (mode == "rebind_false" || mode == "rebind_true") {
-    bool reconn = (mode == "rebind_true");
+if (mode == "changed_false" || mode == "changed_true") {
+    bool reconn = (mode == "changed_true");
     hash<auto> srv3 = startSrv("127.0.0.3");
     on_exit srv3.stop();
     SandboxManager sm();
@@ -1157,7 +1157,7 @@ if (mode == "rebind_false" || mode == "rebind_true") {
     string err = "NONE";
     string desc = "";
     try {
-        AmqpConnection c = p.callFunction("makeConn", sprintf("amqp://rebind.test:%d", srv3.port), reconn, 3, 50);
+        AmqpConnection c = p.callFunction("makeConn", sprintf("amqp://changed.test:%d", srv3.port), reconn, 3, 50);
         c.close();
     } catch (hash<ExceptionInfo> ex) {
         err = ex.err;
@@ -1295,7 +1295,7 @@ if (mode == "rebind_false" || mode == "rebind_true") {
         string qore_bin = QORE_ARGV[0];
         code runChild = string sub (string mode) {
             int rc;
-            string cmd = sprintf("LD_PRELOAD=%s/shim.so AMQP_REBIND_COUNT_FILE=%s/rebind_count.txt "
+            string cmd = sprintf("LD_PRELOAD=%s/shim.so AMQP_CHANGED_COUNT_FILE=%s/changed_count.txt "
                 "AMQP_SHIFT_STATE_FILE=%s/shift_state.txt %s %s/child.q %s 2>&1",
                 tmpdir, tmpdir, tmpdir, qore_bin, tmpdir, mode);
             string out = backquote(cmd, \rc);
@@ -1305,20 +1305,20 @@ if (mode == "rebind_false" || mode == "rebind_true") {
 
         # 1. reconnect=False address change -> 1 lookup only, 0 hits on denied 127.0.0.3
         {
-            try { unlink(tmpdir + "/rebind_count.txt"); } catch () {}
-            string out = runChild("rebind_false");
-            assertTrue(out.find("err=AMQP-CONNECTION-ERROR") >= 0, "rebind_false failed connect: " + out);
-            assertTrue(out.find("hits3=0") >= 0, "rebind_false did not connect to denied 127.0.0.3: " + out);
-            int lookups = trim(ReadOnlyFile::readTextFile(tmpdir + "/rebind_count.txt")).toInt();
-            assertEq(1, lookups, "rebind_false performed exactly 1 lookup");
+            try { unlink(tmpdir + "/changed_count.txt"); } catch () {}
+            string out = runChild("changed_false");
+            assertTrue(out.find("err=AMQP-CONNECTION-ERROR") >= 0, "changed_false failed connect: " + out);
+            assertTrue(out.find("hits3=0") >= 0, "changed_false did not connect to denied 127.0.0.3: " + out);
+            int lookups = trim(ReadOnlyFile::readTextFile(tmpdir + "/changed_count.txt")).toInt();
+            assertEq(1, lookups, "changed_false performed exactly 1 lookup");
         }
 
         # 2. reconnect=True address change -> NETWORK-ACCESS-DENIED, 0 hits on denied 127.0.0.3
         {
-            try { unlink(tmpdir + "/rebind_count.txt"); } catch () {}
-            string out = runChild("rebind_true");
-            assertTrue(out.find("NETWORK-ACCESS-DENIED") >= 0, "rebind_true reported NETWORK-ACCESS-DENIED: " + out);
-            assertTrue(out.find("hits3=0") >= 0, "rebind_true did not connect to denied 127.0.0.3: " + out);
+            try { unlink(tmpdir + "/changed_count.txt"); } catch () {}
+            string out = runChild("changed_true");
+            assertTrue(out.find("NETWORK-ACCESS-DENIED") >= 0, "changed_true reported NETWORK-ACCESS-DENIED: " + out);
+            assertTrue(out.find("hits3=0") >= 0, "changed_true did not connect to denied 127.0.0.3: " + out);
         }
 
         # 3. B1b: all resolved addresses have '%' scope ID -> fail closed with NETWORK-ACCESS-DENIED
