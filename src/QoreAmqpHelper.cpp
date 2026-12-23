@@ -29,6 +29,11 @@
 #include <proton/codec/decoder.hpp>
 #include <proton/codec/encoder.hpp>
 
+#include <arpa/inet.h>
+
+#include <algorithm>
+#include <cctype>
+
 QoreValue QoreAmqpHelper::protonToQore(const proton::value& val, ExceptionSink* xsink) {
     if (val.empty()) {
         return QoreValue();
@@ -542,76 +547,261 @@ std::string QoreAmqpHelper::formatError(const std::string& prefix, const std::st
     return prefix + ": " + msg;
 }
 
-void QoreAmqpHelper::parseUrl(const std::string& url, std::string& host, int& port,
-        std::string& user, std::string& password) {
-    // URL format: amqp[s]://[user[:password]@]host[:port][/path]
-    bool tls = (url.substr(0, 5) == "amqps");
-    port = tls ? 5671 : 5672;
-    user.clear();
-    password.clear();
+namespace {
 
-    // Find the authority part (after "://")
-    size_t auth_start = url.find("://");
-    if (auth_start == std::string::npos) {
-        host = "localhost";
-        return;
+int hexDigitValue(unsigned char c) {
+    if (c >= '0' && c <= '9') {
+        return c - '0';
     }
-    auth_start += 3;
+    if (c >= 'a' && c <= 'f') {
+        return 10 + (c - 'a');
+    }
+    if (c >= 'A' && c <= 'F') {
+        return 10 + (c - 'A');
+    }
+    return -1;
+}
 
-    // Find end of authority (before "/" or end of string)
-    size_t auth_end = url.find('/', auth_start);
+bool percentDecodeUserinfo(const std::string& raw, std::string& out, std::string& err) {
+    out.clear();
+    out.reserve(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(raw[i]);
+        if (c == '%') {
+            if (i + 2 >= raw.size()) {
+                err = "invalid AMQP URL: truncated percent-encoding in userinfo";
+                return false;
+            }
+            int hi = hexDigitValue(static_cast<unsigned char>(raw[i + 1]));
+            int lo = hexDigitValue(static_cast<unsigned char>(raw[i + 2]));
+            if (hi < 0 || lo < 0) {
+                err = "invalid AMQP URL: malformed percent-encoding in userinfo";
+                return false;
+            }
+            unsigned char decoded = static_cast<unsigned char>((hi << 4) | lo);
+            if (decoded == 0) {
+                err = "invalid AMQP URL: percent-encoded NUL byte in userinfo";
+                return false;
+            }
+            out.push_back(static_cast<char>(decoded));
+            i += 2;
+        } else if (c <= 0x20 || c == 0x7f) {
+            err = "invalid AMQP URL: contains control character or whitespace";
+            return false;
+        } else if (c == '/' || c == '?' || c == '#' || c == '@') {
+            err = "invalid AMQP URL: illegal character in userinfo";
+            return false;
+        } else {
+            // Accept every other byte in userinfo (including non-RFC-3986 ASCII characters
+            // such as ^, |, ", {, }, [, ] and UTF-8 sequences): user and password are decoded
+            // here and passed to Proton as explicit connection options, never re-parsed by Proton.
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    return true;
+}
+
+bool parseStrictPort(const std::string& port_str, int& port, std::string& err) {
+    if (port_str.empty()) {
+        // RFC 3986 section 3.2.3: an empty port uses the scheme default port
+        return true;
+    }
+    unsigned long val = 0;
+    for (unsigned char c : port_str) {
+        if (c < '0' || c > '9') {
+            err = "invalid AMQP URL: port must be a numeric TCP port (1-65535)";
+            return false;
+        }
+        val = val * 10 + static_cast<unsigned long>(c - '0');
+        if (val > 65535) {
+            err = "invalid AMQP URL: port out of range (must be 1-65535)";
+            return false;
+        }
+    }
+    if (val == 0) {
+        err = "invalid AMQP URL: port out of range (must be 1-65535)";
+        return false;
+    }
+    port = static_cast<int>(val);
+    return true;
+}
+
+} // anonymous namespace
+
+bool QoreAmqpHelper::parseUrlStrict(const std::string& url, QoreAmqpParsedUrl& out,
+        std::string& err) {
+    out = QoreAmqpParsedUrl{};
+    err.clear();
+
+    if (url.empty()) {
+        err = "empty 'url' option";
+        return false;
+    }
+
+    // Reject NUL, ASCII control characters (0x00-0x1f, 0x7f), and space (0x20) anywhere in the URL;
+    // non-ASCII bytes are checked specifically on the host so UTF-8 credentials remain valid
+    for (unsigned char c : url) {
+        if (c <= 0x20 || c == 0x7f) {
+            err = "invalid AMQP URL: contains control character or whitespace";
+            return false;
+        }
+    }
+
+    // Scheme must be strictly "amqp://" or "amqps://" (case-insensitive per RFC 3986)
+    size_t scheme_end = url.find("://");
+    if (scheme_end == std::string::npos) {
+        err = "invalid URL scheme: expected 'amqp://' or 'amqps://'";
+        return false;
+    }
+
+    std::string scheme = url.substr(0, scheme_end);
+    std::transform(scheme.begin(), scheme.end(), scheme.begin(),
+        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (scheme == "amqp") {
+        out.tls = false;
+        out.port = 5672;
+    } else if (scheme == "amqps") {
+        out.tls = true;
+        out.port = 5671;
+    } else {
+        err = "invalid URL scheme: expected 'amqp://' or 'amqps://'";
+        return false;
+    }
+
+    // RFC 3986 section 3.2: authority ends at the first '/', '?', '#', or end of string
+    size_t auth_start = scheme_end + 3;
+    size_t auth_end = url.find_first_of("/?#", auth_start);
     if (auth_end == std::string::npos) {
         auth_end = url.size();
     }
 
     std::string authority = url.substr(auth_start, auth_end - auth_start);
+    if (authority.empty()) {
+        err = "invalid AMQP URL: missing host";
+        return false;
+    }
 
-    // Extract userinfo (user:password@)
-    size_t at_pos = authority.rfind('@');
-    if (at_pos != std::string::npos) {
-        std::string userinfo = authority.substr(0, at_pos);
-        authority = authority.substr(at_pos + 1);
+    // Reject multiple '@' characters in authority (raw '@' is forbidden in userinfo and host)
+    size_t first_at = authority.find('@');
+    size_t last_at = authority.rfind('@');
+    if (first_at != last_at) {
+        err = "invalid AMQP URL: multiple '@' characters in authority";
+        return false;
+    }
 
-        size_t colon = userinfo.find(':');
+    std::string hostport;
+    if (first_at != std::string::npos) {
+        std::string raw_userinfo = authority.substr(0, first_at);
+        hostport = authority.substr(first_at + 1);
+
+        size_t colon = raw_userinfo.find(':');
         if (colon != std::string::npos) {
-            user = userinfo.substr(0, colon);
-            password = userinfo.substr(colon + 1);
-        } else {
-            user = userinfo;
-        }
-    }
-
-    // Check for IPv6 literal [host]:port
-    if (!authority.empty() && authority[0] == '[') {
-        size_t bracket_end = authority.find(']');
-        if (bracket_end != std::string::npos) {
-            host = authority.substr(1, bracket_end - 1);
-            if (bracket_end + 1 < authority.size() && authority[bracket_end + 1] == ':') {
-                port = std::stoi(authority.substr(bracket_end + 2));
+            if (!percentDecodeUserinfo(raw_userinfo.substr(0, colon), out.user, err)) {
+                return false;
             }
-            return;
-        }
-    }
-
-    // host:port or just host
-    size_t colon_pos = authority.rfind(':');
-    if (colon_pos != std::string::npos) {
-        host = authority.substr(0, colon_pos);
-        try {
-            port = std::stoi(authority.substr(colon_pos + 1));
-        } catch (...) {
-            // Invalid port — use default
+            if (!percentDecodeUserinfo(raw_userinfo.substr(colon + 1), out.password, err)) {
+                return false;
+            }
+        } else {
+            if (!percentDecodeUserinfo(raw_userinfo, out.user, err)) {
+                return false;
+            }
         }
     } else {
-        host = authority;
+        hostport = authority;
     }
 
-    if (host.empty()) {
-        host = "localhost";
+    if (hostport.empty()) {
+        err = "invalid AMQP URL: missing host";
+        return false;
     }
-}
 
-void QoreAmqpHelper::parseUrlHostPort(const std::string& url, std::string& host, int& port) {
-    std::string user, password;
-    parseUrl(url, host, port, user, password);
+    // Parse host and optional port
+    if (hostport[0] == '[') {
+        size_t bracket_end = hostport.find(']');
+        if (bracket_end == std::string::npos) {
+            err = "invalid AMQP URL: unclosed '[' in IPv6 host literal";
+            return false;
+        }
+        std::string raw_host = hostport.substr(1, bracket_end - 1);
+        if (raw_host.empty()) {
+            err = "invalid AMQP URL: empty IPv6 host literal";
+            return false;
+        }
+        struct in6_addr in6;
+        if (inet_pton(AF_INET6, raw_host.c_str(), &in6) != 1) {
+            err = "invalid AMQP URL: malformed IPv6 address literal";
+            return false;
+        }
+        char canonical_v6[INET6_ADDRSTRLEN];
+        if (!inet_ntop(AF_INET6, &in6, canonical_v6, sizeof(canonical_v6))) {
+            err = "invalid AMQP URL: failed to format IPv6 address literal";
+            return false;
+        }
+        std::string after = hostport.substr(bracket_end + 1);
+        if (!after.empty()) {
+            if (after[0] != ':') {
+                err = "invalid AMQP URL: unexpected characters after IPv6 address literal";
+                return false;
+            }
+            if (!parseStrictPort(after.substr(1), out.port, err)) {
+                return false;
+            }
+        }
+        out.ipv6 = true;
+        out.host = canonical_v6;
+    } else {
+        if (hostport.find_first_of("[]") != std::string::npos) {
+            err = "invalid AMQP URL: unexpected bracket in host";
+            return false;
+        }
+        size_t colon_pos = hostport.find(':');
+        std::string raw_host;
+        if (colon_pos != std::string::npos) {
+            if (hostport.find(':', colon_pos + 1) != std::string::npos) {
+                err = "invalid AMQP URL: multiple ':' characters in host/port";
+                return false;
+            }
+            raw_host = hostport.substr(0, colon_pos);
+            if (!parseStrictPort(hostport.substr(colon_pos + 1), out.port, err)) {
+                return false;
+            }
+        } else {
+            raw_host = hostport;
+        }
+
+        if (raw_host.empty()) {
+            err = "invalid AMQP URL: missing host";
+            return false;
+        }
+
+        // Restrict non-IPv6 hosts to safe ASCII hostname / IPv4 characters so Proton and
+        // getaddrinfo() cannot split or decode the host differently
+        for (unsigned char c : raw_host) {
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_')) {
+                if (c >= 0x80) {
+                    err = "invalid AMQP URL: non-ASCII byte in host (use punycode xn-- form)";
+                } else {
+                    err = "invalid AMQP URL: illegal character in host";
+                }
+                return false;
+            }
+        }
+        out.ipv6 = false;
+        out.host = raw_host;
+    }
+
+    // Reconstruct canonical URL containing only scheme, host, and numeric port
+    out.connect_url = out.tls ? "amqps://" : "amqp://";
+    if (out.ipv6) {
+        out.connect_url += '[';
+        out.connect_url += out.host;
+        out.connect_url += ']';
+    } else {
+        out.connect_url += out.host;
+    }
+    out.connect_url += ':';
+    out.connect_url += std::to_string(out.port);
+    return true;
 }

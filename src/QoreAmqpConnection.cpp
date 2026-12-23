@@ -214,10 +214,18 @@ QoreListNode* parseQueryResponse(const QoreHashNode* result, const TypedHashDecl
 void QoreAmqpConnection::Handler::on_container_startImpl(proton::container& c) {
     proton::connection_options co;
 
-    // SASL
+    // SASL: explicit options override URL credentials; Proton receives only the
+    // canonical scheme://host:port URL so it never re-parses userinfo
     if (!conn_.sasl_username_.empty()) {
         co.user(conn_.sasl_username_);
         co.password(conn_.sasl_password_);
+    } else {
+        if (!conn_.parsed_url_.user.empty()) {
+            co.user(conn_.parsed_url_.user);
+        }
+        if (!conn_.parsed_url_.password.empty()) {
+            co.password(conn_.parsed_url_.password);
+        }
     }
     if (!conn_.sasl_mechanism_.empty()) {
         co.sasl_allowed_mechs(conn_.sasl_mechanism_);
@@ -256,7 +264,7 @@ void QoreAmqpConnection::Handler::on_container_startImpl(proton::container& c) {
     }
 
     // Apply the configured trust and client identity before the transport is opened.
-    if (conn_.url_.compare(0, 8, "amqps://") == 0) {
+    if (conn_.parsed_url_.tls) {
         auto verify = conn_.ssl_verify_ ? proton::ssl::VERIFY_PEER_NAME : proton::ssl::ANONYMOUS_PEER;
         if (!conn_.ssl_client_cert_.empty()) {
             proton::ssl_certificate identity(conn_.ssl_client_cert_, conn_.ssl_client_key_);
@@ -268,7 +276,7 @@ void QoreAmqpConnection::Handler::on_container_startImpl(proton::container& c) {
         }
     }
 
-    c.connect(conn_.url_, co);
+    c.connect(conn_.parsed_url_.connect_url, co);
 }
 
 void QoreAmqpConnection::Handler::on_connection_openImpl(proton::connection& c) {
@@ -681,12 +689,13 @@ QoreAmqpConnection::QoreAmqpConnection(const QoreHashNode* options, ExceptionSin
         xsink->raiseException("AMQP-CONNECTION-ERROR", "empty 'url' option");
         return;
     }
-    url_.assign(url_str->c_str(), url_str->size());
+    std::string raw_url(url_str->c_str(), url_str->size());
 
-    // Validate URL scheme
-    if (url_.substr(0, 4) != "amqp") {
-        xsink->raiseException("AMQP-CONNECTION-ERROR",
-            "invalid URL scheme: expected 'amqp://' or 'amqps://', got '%s'", url_.c_str());
+    // Parse and validate the URL once; the checked host/port and canonical connect_url
+    // both come from parsed_url_ so Proton never parses raw URL text differently
+    std::string parse_err;
+    if (!QoreAmqpHelper::parseUrlStrict(raw_url, parsed_url_, parse_err)) {
+        xsink->raiseException("AMQP-CONNECTION-ERROR", "%s", parse_err.c_str());
         return;
     }
 
@@ -810,10 +819,9 @@ QoreAmqpConnection::QoreAmqpConnection(const QoreHashNode* options, ExceptionSin
         }
     }
 
-    // Note: Proton extracts credentials from the URL automatically when
-    // amqp://user:pass@host is passed to container::connect(). We only need
-    // to extract them here for the checkNetworkAccess() host parsing.
-    // Explicit SASL options (set above) override URL credentials in Proton.
+    // Credentials extracted from the URL during parseUrlStrict() are passed to
+    // Proton via connection_options::user()/password() unless explicit SASL options
+    // above override them.
 }
 
 QoreAmqpConnection::~QoreAmqpConnection() {
@@ -855,7 +863,7 @@ void QoreAmqpConnection::connect(ExceptionSink* xsink) {
     }
 
     // Check certificate files in the caller's sandbox before the background thread reads them.
-    if (url_.compare(0, 8, "amqps://") == 0) {
+    if (parsed_url_.tls) {
         if (ssl_client_cert_.empty() != ssl_client_key_.empty()) {
             xsink->raiseException("AMQP-CONNECTION-ERROR",
                 "TLS client_cert and client_key must be supplied together");
@@ -1033,9 +1041,8 @@ bool QoreAmqpConnection::checkNetworkAccess(ExceptionSink* xsink) const {
         return true;
     }
 
-    std::string host;
-    int port;
-    QoreAmqpHelper::parseUrlHostPort(url_, host, port);
+    const std::string& host = parsed_url_.host;
+    int port = parsed_url_.port;
 
     // Phase 1: preliminary hostname pattern check (pre-DNS)
     const QoreNetworkSecurityManager& net = smh->network();

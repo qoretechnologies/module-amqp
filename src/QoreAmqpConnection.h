@@ -526,7 +526,7 @@ private:
         const std::string& type, const std::string& name, ExceptionSink* xsink);
 
     // Connection options
-    std::string url_;
+    QoreAmqpParsedUrl parsed_url_;
     std::string container_id_;
     std::string virtual_host_;
     int heartbeat_ = 0;

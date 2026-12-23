@@ -4,6 +4,28 @@
 
     @tableofcontents
 
+    @section amqp_v1_1 amqp Module Version 1.1
+    - @ref Qore::Amqp::AmqpConnection "AmqpConnection" now parses and validates AMQP URLs in a single pass at
+      construction time and passes a canonical \c scheme://host:port target (with decoded credentials supplied through
+      Proton connection options) so that the host, port, and TLS scheme checked by the sandbox always match what Qpid
+      Proton connects to; the following previously accepted URL forms are now refused (with replacements):
+      - unencoded \c '#' or \c '?' in a username or password: these now terminate the authority per RFC 3986
+        (for example, \c amqp://user:12#x@host parses host \c user and port \c 12); percent-encode as \c %23 or
+        \c %3F, or supply credentials via the \c sasl option hash
+      - multiple raw \c '@' characters in the authority: percent-encode literal \c '@' in credentials as \c %40, or
+        supply credentials via the \c sasl option hash
+      - an unencoded \c '%' in userinfo that is not followed by two hexadecimal digits (such as \c 50%off, which
+        Proton previously truncated): percent-encode as \c %25, or supply credentials via the \c sasl option hash
+      - a missing host (\c amqp://, \c amqp://:5673, which previously fell back to \c localhost in the sandbox check):
+        specify an explicit host such as \c amqp://localhost:5673
+      - IPv6 link-local zone identifiers (such as \c amqp://[fe80::1%eth0]:5672): zone identifiers are not accepted
+      - non-ASCII host names: use the ASCII punycode (\c xn--) form instead (non-ASCII UTF-8 bytes in usernames and
+        passwords continue to work)
+      - control characters or spaces in the URL: percent-encode them in credentials or pass credentials via the
+        \c sasl option hash
+      - an empty port (\c amqp://host: or \c amqps://[::1]:) continues to use the default port for the scheme
+        (\c 5672 for \c amqp, \c 5671 for \c amqps)
+
     @section amqp_v1_0 amqp Module Version 1.0
     - initial release
     - the TLS certificate and key files of the \c ssl options are refused with \c PERMISSION-DENIED when the

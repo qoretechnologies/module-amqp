@@ -38,7 +38,7 @@ QoreNamespace AmqpNs("Qore::Amqp");
 
 extern "C" DLLEXPORT void amqp_qore_module_desc(QoreModuleInfo& mod_info) {
     mod_info.name = "amqp";
-    mod_info.version = "1.0.0";
+    mod_info.version = "1.1.0";
     mod_info.desc = "Qore AMQP 1.0 module";
     mod_info.author = "Qore Technologies, s.r.o.";
     mod_info.url = "https://github.com/qoretechnologies/module-amqp";
