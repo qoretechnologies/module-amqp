@@ -40,8 +40,8 @@ class UrlSandboxHostCheckTest inherits QUnit::Test {
         on_exit stopListeners();
         addTestCase("baseline allowed and denied hosts", \testBaselineAllowedAndDenied());
         addTestCase("at-sign after slash, query, and fragment delimiters", \testAtAfterDelimiters());
-        addTestCase("missing scheme separator and amqp prefix smuggling", \testMissingSchemeAndPrefixSmuggling());
-        addTestCase("multiple at-signs and userinfo smuggling", \testMultipleAtAndUserinfoSmuggling());
+        addTestCase("missing scheme separator and invalid amqp prefix", \testMissingSchemeAndInvalidPrefix());
+        addTestCase("multiple at-signs and malformed userinfo", \testMultipleAtAndMalformedUserinfo());
         addTestCase("embedded NUL and control characters", \testEmbeddedNulAndControlChars());
         addTestCase("IPv6, empty port, and port edge cases", \testIpv6AndPortValidation());
         addTestCase("percent-encoding in host and userinfo", \testPercentEncoding());
@@ -53,8 +53,8 @@ class UrlSandboxHostCheckTest inherits QUnit::Test {
             \testUrlCredentialsAndOverrideOnWire());
         addTestCase("reconnect re-checks sandbox policy and preserves virtual_host / TLS verification",
             \testReconnectSandboxEnforcement());
-        addTestCase("multi-address DNS rebinding, scoped-only fail-closed, fallback, and reconnect rotation",
-            \testMultiAddressRebindingAndRotation());
+        addTestCase("multi-address lookup changes, scoped-only denial, fallback, and reconnect rotation",
+            \testMultiAddressLookupAndRotation());
         set_return_value(main());
     }
 
@@ -328,7 +328,7 @@ hash<auto> sub tryConnect(string url, *hash<AmqpSslOptions> ssl) {
         }
     }
 
-    testMissingSchemeAndPrefixSmuggling() {
+    testMissingSchemeAndInvalidPrefix() {
         # Allow localhost (127.0.0.1 + ::1) so the old parseUrl fallback to localhost:5672 would PASS the sandbox!
         Program p = makeSandboxedProgram(makeAllowAAndLocalhost());
 
@@ -357,7 +357,7 @@ hash<auto> sub tryConnect(string url, *hash<AmqpSslOptions> ssl) {
         }
     }
 
-    testMultipleAtAndUserinfoSmuggling() {
+    testMultipleAtAndMalformedUserinfo() {
         Program p = makeSandboxedProgram(makeAllowAOnly());
 
         list<string> multi_at_urls = (
@@ -970,7 +970,7 @@ AmqpConnection sub connectWithReconnect(string url, int max_attempts, *hash<Amqp
         }
     }
 
-    testMultiAddressRebindingAndRotation() {
+    testMultiAddressLookupAndRotation() {
         if (PlatformOS != "Linux") {
             testSkip("LD_PRELOAD getaddrinfo() shim test is Linux-only");
         }
@@ -1266,6 +1266,24 @@ if (mode == "rebind_false" || mode == "rebind_true") {
     c.close();
     printf("RESULT h2_init=%d h3_init=%d h2_after=%d h3_after=%d reconnected=%y\n",
         h2_init, h3_init, h2_after, h3_after, reconnected);
+} else if (mode == "two_all_dead_false") {
+    # Multi-address reconnect=False where every checked address refuses connection must
+    # preserve the real transport error instead of "Too many reconnect attempts"
+    Socket s();
+    s.bindINET("127.0.0.1", "0", True);
+    int dead_port = s.getSocketInfo().port;
+    s.close();
+    SandboxManager sm();
+    sm.setNetworkDefaultPolicy(False);
+    sm.addNetworkAllowedIPRange("127.0.0.2/32");
+    sm.addNetworkAllowedIPRange("127.0.0.3/32");
+    Program p = makeP(sm);
+    try {
+        p.callFunction("makeConn", sprintf("amqp://two.test:%d", dead_port), False, 0, 0);
+        printf("RESULT unexpected_connect\n");
+    } catch (hash<ExceptionInfo> ex) {
+        printf("RESULT err=%s desc=%s\n", ex.err, ex.desc);
+    }
 }
 ';
         {
@@ -1285,22 +1303,22 @@ if (mode == "rebind_false" || mode == "rebind_true") {
             return out;
         };
 
-        # 1. B1: reconnect=False DNS rebinding -> 1 DNS lookup only, 0 hits on denied 127.0.0.3
+        # 1. reconnect=False address change -> 1 lookup only, 0 hits on denied 127.0.0.3
         {
             try { unlink(tmpdir + "/rebind_count.txt"); } catch () {}
             string out = runChild("rebind_false");
             assertTrue(out.find("err=AMQP-CONNECTION-ERROR") >= 0, "rebind_false failed connect: " + out);
-            assertTrue(out.find("hits3=0") >= 0, "rebind_false NEVER connected to denied 127.0.0.3: " + out);
+            assertTrue(out.find("hits3=0") >= 0, "rebind_false did not connect to denied 127.0.0.3: " + out);
             int lookups = trim(ReadOnlyFile::readTextFile(tmpdir + "/rebind_count.txt")).toInt();
-            assertEq(1, lookups, "rebind_false performed exactly 1 DNS lookup (Proton never re-resolved hostname)");
+            assertEq(1, lookups, "rebind_false performed exactly 1 lookup");
         }
 
-        # 2. B1: reconnect=True DNS rebinding -> NETWORK-ACCESS-DENIED, 0 hits on denied 127.0.0.3
+        # 2. reconnect=True address change -> NETWORK-ACCESS-DENIED, 0 hits on denied 127.0.0.3
         {
             try { unlink(tmpdir + "/rebind_count.txt"); } catch () {}
             string out = runChild("rebind_true");
             assertTrue(out.find("NETWORK-ACCESS-DENIED") >= 0, "rebind_true reported NETWORK-ACCESS-DENIED: " + out);
-            assertTrue(out.find("hits3=0") >= 0, "rebind_true NEVER connected to denied 127.0.0.3: " + out);
+            assertTrue(out.find("hits3=0") >= 0, "rebind_true did not connect to denied 127.0.0.3: " + out);
         }
 
         # 3. B1b: all resolved addresses have '%' scope ID -> fail closed with NETWORK-ACCESS-DENIED
@@ -1344,6 +1362,16 @@ if (mode == "rebind_false" || mode == "rebind_true") {
             assertTrue(out.find("h2_after=1 h3_after=1") >= 0,
                 "shift reconnected to 127.0.0.3 and NEVER dialed denied 127.0.0.2 again: " + out);
             assertTrue(out.find("reconnected=True") >= 0, "shift reconnected cleanly: " + out);
+        }
+
+        # 8. reconnect=False with two dead checked addresses preserves real transport error text
+        {
+            string out = runChild("two_all_dead_false");
+            assertTrue(out.find("err=AMQP-CONNECTION-ERROR") >= 0, "two_all_dead_false raised AMQP-CONNECTION-ERROR: " + out);
+            assertTrue(out.find("Connection refused") >= 0,
+                "two_all_dead_false reported real Connection refused error: " + out);
+            assertEq(-1, out.find("Too many reconnect attempts"),
+                "two_all_dead_false did not mask error with Too many reconnect attempts: " + out);
         }
     }
 }

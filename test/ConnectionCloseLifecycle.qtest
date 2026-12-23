@@ -244,8 +244,8 @@ public class ConnectionCloseLifecycleTest inherits QUnit::Test {
             assertTrue(conn.isConnected());
             srv.drop();
             waitDisconnected(conn);
+            assertFalse(conn.isConnected(), "lost non-reconnecting connection is disconnected before destructor");
             delete conn;
-            assertTrue(True, "destructor completed on lost non-reconnecting connection");
         }
     }
 
@@ -267,8 +267,9 @@ public class ConnectionCloseLifecycleTest inherits QUnit::Test {
             usleep(120ms);
             conn.close();
             assertFalse(conn.isConnected());
+            assertEq(0, (select conn.getConnectionEvents(), $1.event == "amqp-reconnected").size(),
+                "no reconnect occurred after close");
             delete conn;
-            assertTrue(True, "close() + delete stopped infinite-reconnect event loop");
         }
 
         # 2. Same state, direct destructor WITHOUT calling close()
@@ -285,8 +286,8 @@ public class ConnectionCloseLifecycleTest inherits QUnit::Test {
             srv.stop();
             waitDisconnected(conn);
             usleep(120ms);
+            assertFalse(conn.isConnected(), "reconnecting connection is disconnected before destructor");
             delete conn;
-            assertTrue(True, "destructor alone stopped infinite-reconnect event loop");
         }
     }
 
@@ -430,12 +431,12 @@ public class ConnectionCloseLifecycleTest inherits QUnit::Test {
         # Schedule close() to run directly on Proton's event thread (must not self-join/deadlock)
         call_object_method(conn, "debugCloseOnEventThread");
         waitDisconnected(conn);
+        assertFalse(conn.isConnected(), "connection disconnected after close on event loop thread");
 
         # Main thread close() + delete joins the exited event thread cleanly
         conn.close();
         assertFalse(conn.isConnected());
         delete conn;
-        assertTrue(True, "close() called on event loop's own thread stopped loop without deadlock");
     }
 
     testConcurrentCloseTwoThreads() {

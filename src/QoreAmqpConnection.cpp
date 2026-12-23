@@ -290,6 +290,8 @@ void QoreAmqpConnection::Handler::on_container_startImpl(proton::container& c) {
         conn_.sandbox_initial_attempts_ = 0;
         conn_.sandbox_reconnect_idx_ = 0;
         conn_.reconnect_denied_ = false;
+        conn_.sandbox_closed_ = false;
+        conn_.disconnected_event_pushed_ = false;
         conn_.last_transport_error_.clear();
 
         target_url = conn_.initial_connect_urls_[0];
@@ -309,9 +311,12 @@ void QoreAmqpConnection::Handler::on_container_startImpl(proton::container& c) {
         } else if (conn_.initial_connect_urls_.size() > 1) {
             // Multiple checked IPs with reconnect disabled: use Proton's single-pass failover across
             // the remaining checked numeric IP(s) only, without re-resolving the hostname or
-            // reconnecting after the initial connect succeeds
+            // reconnecting after the initial connect succeeds.  Allow one extra attempt slot above
+            // (size - 1) so Proton preserves the real transport/TLS error of the final address
+            // instead of replacing it with "Too many reconnect attempts (N-1)";
+            // on_transport_errorImpl() closes the connection once every checked address has been tried.
             proton::reconnect_options ro;
-            ro.max_attempts(static_cast<int>(conn_.initial_connect_urls_.size() - 1));
+            ro.max_attempts(static_cast<int>(conn_.initial_connect_urls_.size()));
             ro.delay(proton::duration(1));
             co.reconnect(ro);
             co.failover_urls({target_url});
@@ -345,6 +350,8 @@ void QoreAmqpConnection::Handler::on_connection_openImpl(proton::connection& c) 
     bool is_reconnect = conn_.was_connected_;
     conn_.sandbox_initial_done_ = true;
     conn_.sandbox_reconnect_idx_ = 0;
+    conn_.sandbox_closed_ = false;
+    conn_.disconnected_event_pushed_ = false;
     {
         std::lock_guard<std::mutex> lock(conn_.wq_mutex_);
         if (conn_.closing_.load()) {
@@ -433,7 +440,10 @@ void QoreAmqpConnection::Handler::on_connection_closeImpl(proton::connection& c)
         conn_.connected_ = false;
     }
     conn_.connected_since_epoch_us_ = 0;
-    conn_.pushEvent("amqp-disconnected");
+    if (!conn_.disconnected_event_pushed_) {
+        conn_.disconnected_event_pushed_ = true;
+        conn_.pushEvent("amqp-disconnected");
+    }
 
     // Wake up any waiting receivers
     {
@@ -703,146 +713,169 @@ void QoreAmqpConnection::Handler::on_transport_closeImpl(proton::transport& t) {
 }
 
 void QoreAmqpConnection::Handler::on_transport_errorImpl(proton::transport& t) {
-    bool is_closing = false;
-    {
-        std::lock_guard<std::mutex> lock(conn_.wq_mutex_);
-        conn_.work_queue_ = nullptr;
-        conn_.conn_wq_ = nullptr;
-        conn_.transport_live_ = false;
-        conn_.connected_ = false;
-        is_closing = conn_.closing_.load();
-    }
-    if (is_closing) {
-        try {
-            t.connection().close();
-        } catch (...) {}
-        try {
-            t.connection().container().stop();
-        } catch (...) {}
-        return;
-    }
-    std::string err = t.error().what();
-    conn_.last_transport_error_ = err;
-    conn_.pushEvent("amqp-error", err);
+    try {
+        bool is_closing = false;
+        {
+            std::lock_guard<std::mutex> lock(conn_.wq_mutex_);
+            conn_.work_queue_ = nullptr;
+            conn_.conn_wq_ = nullptr;
+            conn_.transport_live_ = false;
+            conn_.connected_ = false;
+            is_closing = conn_.closing_.load();
+        }
+        if (is_closing) {
+            try {
+                t.connection().close();
+            } catch (...) {}
+            try {
+                t.connection().container().stop();
+            } catch (...) {}
+            return;
+        }
+        // Suppress duplicate transport-error callbacks emitted after we already closed this
+        // failed connection (policy denial, failed lookup, or exhausted non-reconnect fallback)
+        if (conn_.reconnect_denied_ || conn_.sandbox_closed_) {
+            return;
+        }
+        std::string err = t.error().what();
+        conn_.last_transport_error_ = err;
+        conn_.pushEvent("amqp-error", err);
 
-    if (conn_.connect_sandbox_) {
-        if (!conn_.reconnect_) {
-            if (conn_.sandbox_initial_done_) {
-                // Initial multi-IP fallback already opened once and reconnect is disabled:
-                // close the connection so Proton never reconnects after a subsequent disconnect
-                try {
-                    t.connection().close();
-                } catch (...) {}
-            } else {
-                ++conn_.sandbox_initial_attempts_;
-                if (conn_.sandbox_initial_attempts_ < conn_.initial_connect_urls_.size()) {
-                    proton::connection_options upd;
-                    upd.failover_urls({conn_.initial_connect_urls_[conn_.sandbox_initial_attempts_]});
-                    t.connection().update_options(upd);
-                    return;
+        // Wake waiting receivers, senders, link-attach, and transaction callers immediately
+        // before any blocking hostname lookup or policy check on reconnect
+        {
+            std::lock_guard<std::mutex> lock(conn_.recv_mutex_);
+            conn_.recv_cv_.broadcast();
+        }
+        {
+            std::lock_guard<std::mutex> lock(conn_.send_mutex_);
+            conn_.send_cv_.broadcast();
+        }
+        {
+            std::lock_guard<std::mutex> lock(conn_.attach_mutex_);
+            conn_.attach_cv_.broadcast();
+        }
+        {
+            std::lock_guard<std::mutex> lock(conn_.txn_mutex_);
+            conn_.txn_cv_.broadcast();
+        }
+
+        if (conn_.connect_sandbox_) {
+            if (!conn_.reconnect_) {
+                if (conn_.sandbox_initial_done_) {
+                    // Initial multi-IP fallback already opened once and reconnect is disabled:
+                    // close the connection so Proton does not reconnect after a subsequent disconnect.
+                    // Because initial multi-IP failover_urls created a Proton reconnect context,
+                    // Proton suppresses on_connection_close for amqp:connection:forced; emit the
+                    // matching amqp-disconnected event and clear connected_since_epoch_us_ here.
+                    conn_.connected_since_epoch_us_ = 0;
+                    if (!conn_.disconnected_event_pushed_ && t.error().name() == "amqp:connection:forced") {
+                        conn_.disconnected_event_pushed_ = true;
+                        conn_.pushEvent("amqp-disconnected");
+                    }
+                    conn_.sandbox_closed_ = true;
+                    try {
+                        t.connection().close();
+                    } catch (...) {}
+                } else {
+                    ++conn_.sandbox_initial_attempts_;
+                    if (conn_.sandbox_initial_attempts_ < conn_.initial_connect_urls_.size()) {
+                        proton::connection_options upd;
+                        upd.failover_urls({conn_.initial_connect_urls_[conn_.sandbox_initial_attempts_]});
+                        t.connection().update_options(upd);
+                        return;
+                    }
+                    // All checked initial addresses failed; close cleanly while preserving the
+                    // real transport/TLS error of the final attempted address
+                    conn_.sandbox_closed_ = true;
+                    try {
+                        t.connection().close();
+                    } catch (...) {}
                 }
-                // All checked initial addresses failed
-                try {
-                    t.connection().close();
-                } catch (...) {}
-            }
-        } else {
-            // Automatic reconnect under a governing sandbox policy: re-check the live policy
-            // before every attempt and supply a single validated IP URL via failover_urls()
-            if (conn_.reconnect_denied_) {
-                return;
-            }
-            bool allowed = false;
-            std::string deny_err;
-            std::vector<std::string> next_urls;
-            if (!conn_.container_thread_registered_) {
-                deny_err = "NETWORK-ACCESS-DENIED: cannot verify network sandbox policy on reconnect";
             } else {
-                ExceptionSink xsink;
-                allowed = conn_.checkNetworkAccessWithManager(conn_.connect_sandbox_, &next_urls, &xsink);
-                if (!allowed || xsink) {
-                    allowed = false;
-                    if (xsink) {
-                        QoreValue err_val = xsink.getExceptionErr();
-                        QoreValue desc_val = xsink.getExceptionDesc();
-                        QoreStringValueHelper err_s(err_val);
-                        QoreStringValueHelper desc_s(desc_val);
-                        deny_err = std::string(err_s->c_str(), err_s->size()) + ": "
-                            + std::string(desc_s->c_str(), desc_s->size());
-                        xsink.clear();
-                    } else {
-                        deny_err = "NETWORK-ACCESS-DENIED: reconnect target denied by network security policy";
+                // Automatic reconnect under a governing sandbox policy: re-check the live policy
+                // before every attempt and supply a single validated IP URL via failover_urls()
+                bool allowed = false;
+                std::string deny_err;
+                std::vector<std::string> next_urls;
+                if (!conn_.container_thread_registered_) {
+                    deny_err = "NETWORK-ACCESS-DENIED: cannot verify network sandbox policy on reconnect";
+                } else {
+                    ExceptionSink xsink;
+                    allowed = conn_.checkNetworkAccessWithManager(conn_.connect_sandbox_, &next_urls, &xsink);
+                    if (!allowed || xsink) {
+                        allowed = false;
+                        if (xsink) {
+                            QoreValue err_val = xsink.getExceptionErr();
+                            QoreValue desc_val = xsink.getExceptionDesc();
+                            QoreStringValueHelper err_s(err_val);
+                            QoreStringValueHelper desc_s(desc_val);
+                            deny_err = std::string(err_s->c_str(), err_s->size()) + ": "
+                                + std::string(desc_s->c_str(), desc_s->size());
+                            xsink.clear();
+                        } else {
+                            deny_err = "NETWORK-ACCESS-DENIED: reconnect target denied by network security policy";
+                        }
                     }
                 }
-            }
 
-            if (!allowed || next_urls.empty()) {
-                conn_.reconnect_denied_ = true;
-                if (deny_err.empty()) {
-                    deny_err = "NETWORK-ACCESS-DENIED: no allowed address for reconnect";
+                if (!allowed || next_urls.empty()) {
+                    conn_.reconnect_denied_ = true;
+                    conn_.sandbox_closed_ = true;
+                    if (deny_err.empty()) {
+                        deny_err = "NETWORK-ACCESS-DENIED: no allowed address for reconnect";
+                    }
+                    conn_.pushEvent("amqp-error", deny_err);
+                    {
+                        std::lock_guard<std::mutex> lock(conn_.connect_mutex_);
+                        conn_.connect_error_ = deny_err;
+                        conn_.connect_cv_.broadcast();
+                    }
+                    // Cancel automatic reconnect on policy denial or lookup failure
+                    t.connection().close();
+                    return;
                 }
-                conn_.pushEvent("amqp-error", deny_err);
-                {
-                    std::lock_guard<std::mutex> lock(conn_.connect_mutex_);
-                    conn_.connect_error_ = deny_err;
-                    conn_.connect_cv_.broadcast();
+
+                // Always call update_options() with a single validated IP URL so Proton rotates
+                // through every checked address, counts retries, and applies reconnect_delay_ms
+                size_t idx = 0;
+                bool defer_initial_error = false;
+                if (!conn_.sandbox_initial_done_) {
+                    ++conn_.sandbox_initial_attempts_;
+                    idx = conn_.sandbox_initial_attempts_ % next_urls.size();
+                    if (conn_.sandbox_initial_attempts_ < conn_.initial_connect_urls_.size()) {
+                        defer_initial_error = true;
+                    }
+                } else {
+                    idx = conn_.sandbox_reconnect_idx_++ % next_urls.size();
                 }
-                {
-                    std::lock_guard<std::mutex> lock(conn_.recv_mutex_);
-                    conn_.recv_cv_.broadcast();
+
+                proton::connection_options upd;
+                upd.failover_urls({next_urls[idx]});
+                t.connection().update_options(upd);
+
+                if (defer_initial_error) {
+                    return;
                 }
-                {
-                    std::lock_guard<std::mutex> lock(conn_.send_mutex_);
-                    conn_.send_cv_.broadcast();
-                }
-                // Cancel automatic reconnect so Proton never dials the denied host/address
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(conn_.connect_mutex_);
+            if (conn_.connect_error_.empty()) {
+                conn_.connect_error_ = err;
+            }
+            conn_.connect_cv_.broadcast();
+        }
+    } catch (...) {
+        if (conn_.connect_sandbox_) {
+            conn_.reconnect_denied_ = true;
+            conn_.sandbox_closed_ = true;
+            try {
                 t.connection().close();
-                return;
-            }
-
-            // Always call update_options() with a single validated IP URL (even if the checked
-            // list is unchanged) so Proton rotates through every checked address, counts retries
-            // and applies reconnect_delay_ms properly, and never reverts to an old first-connect IP
-            size_t idx = 0;
-            bool defer_initial_error = false;
-            if (!conn_.sandbox_initial_done_) {
-                ++conn_.sandbox_initial_attempts_;
-                idx = conn_.sandbox_initial_attempts_ % next_urls.size();
-                if (conn_.sandbox_initial_attempts_ < conn_.initial_connect_urls_.size()) {
-                    defer_initial_error = true;
-                }
-            } else {
-                idx = conn_.sandbox_reconnect_idx_++ % next_urls.size();
-            }
-
-            proton::connection_options upd;
-            upd.failover_urls({next_urls[idx]});
-            t.connection().update_options(upd);
-
-            if (defer_initial_error) {
-                return;
-            }
+            } catch (...) {}
         }
-    }
-
-    {
-        std::lock_guard<std::mutex> lock(conn_.connect_mutex_);
-        if (conn_.connect_error_.empty()) {
-            conn_.connect_error_ = err;
-        }
-        conn_.connect_cv_.broadcast();
-    }
-    {
-        std::lock_guard<std::mutex> lock(conn_.recv_mutex_);
-        conn_.recv_cv_.broadcast();
-    }
-    {
-        std::lock_guard<std::mutex> lock(conn_.send_mutex_);
-        conn_.send_cv_.broadcast();
-    }
-    {
-        std::lock_guard<std::mutex> lock(conn_.attach_mutex_);
-        conn_.attach_cv_.broadcast();
+        throw;
     }
 }
 
@@ -3560,8 +3593,8 @@ void QoreAmqpConnection::debugCloseOnEventThread(ExceptionSink* xsink) {
             {
                 std::lock_guard<std::mutex> lk(m);
                 ran = true;
+                cv.notify_one();
             }
-            cv.notify_one();
         }, xsink)) {
         return;
     }

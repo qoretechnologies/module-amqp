@@ -10,7 +10,7 @@
       Proton connection options) so that the host, port, and TLS scheme checked by the sandbox always match what Qpid
       Proton connects to; the following previously accepted URL forms are now refused (with replacements):
       - unencoded \c '#' or \c '?' in a username or password: these now terminate the authority per RFC 3986
-        (for example, \c amqp://user:12#x@host parses host \c user and port \c 12); percent-encode as \c %23 or
+        (for example, <tt>amqp://user:12\#x\@host</tt> parses host \c user and port \c 12); percent-encode as \c %23 or
         \c %3F, or supply credentials via the \c sasl option hash
       - multiple raw \c '@' characters in the authority: percent-encode literal \c '@' in credentials as \c %40, or
         supply credentials via the \c sasl option hash

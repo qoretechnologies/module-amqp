@@ -12,7 +12,7 @@ Qore ABI and minimum runtime requirements are generated from the built modules.
 From qore-packaging, prepare the committed source and build offline::
 
     python3 tools/packaging.py prepare --repo ../module-amqp --ref COMMIT \
-      --name qore-amqp-module --version 1.0.0 --spec qore-amqp-module.spec \
+      --name qore-amqp-module --version 1.1.0 --spec qore-amqp-module.spec \
       --output work/amqp-source
     python3 tools/build-local.py --source work/amqp-source \
       --image TARGET_SDK_IMAGE --output results/amqp-build --jobs 2

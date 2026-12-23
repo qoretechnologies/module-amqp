@@ -67,6 +67,11 @@
     \c max_reconnect_attempts counts address attempts rather than full
     address-list rounds, and up to the configured reconnect delay
     (\c reconnect_delay_ms with backoff) may elapse between the policy check
-    and the reconnect dial.  If the re-check denies access or resolution fails,
-    automatic reconnection is cancelled immediately.
+    and the reconnect dial.  If the re-check denies access or hostname
+    resolution fails during an automatic reconnect, automatic reconnection
+    stops, the connection remains disconnected, and subsequent operations such
+    as @ref Qore::Amqp::AmqpConnection::send() "send()" and
+    @ref Qore::Amqp::AmqpConnection::receive() "receive()" raise an exception
+    until the caller reconnects with
+    @ref Qore::Amqp::AmqpConnection::connect() "connect()".
 */

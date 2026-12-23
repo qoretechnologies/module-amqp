@@ -591,6 +591,8 @@ private:
     std::atomic<bool> container_thread_registered_{false};
     // Event-thread-only state for sandboxed multi-address fallback and reconnect rotation
     bool reconnect_denied_ = false;
+    bool sandbox_closed_ = false;
+    bool disconnected_event_pushed_ = false;
     bool sandbox_initial_done_ = false;
     size_t sandbox_initial_attempts_ = 0;
     size_t sandbox_reconnect_idx_ = 0;
