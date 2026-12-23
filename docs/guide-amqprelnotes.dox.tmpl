@@ -30,6 +30,11 @@
       lost, reconnecting, or connecting connection, and fixed a process abort when calling
       @ref Qore::Amqp::AmqpConnection::connect() "AmqpConnection::connect()" again after a connection loss
       (<a href="https://github.com/qoretechnologies/qore/issues/9873">qore#9873</a>)
+    - @ref Qore::Amqp::AmqpConnection "AmqpConnection" now connects only to validated resolved IP addresses under a
+      governing network sandbox policy (including multi-address fallback with \c reconnect disabled, failing closed if
+      no dialable IP address remains) and re-checks the live sandbox policy before every automatic reconnect attempt
+      (rotating one validated IP address per attempt and preserving the configured hostname as the AMQP virtual host
+      and TLS SNI / certificate verification name)
 
     @section amqp_v1_0 amqp Module Version 1.0
     - initial release

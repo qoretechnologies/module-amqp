@@ -242,26 +242,18 @@ void QoreAmqpConnection::Handler::on_container_startImpl(proton::container& c) {
         co.max_frame_size(conn_.max_frame_size_);
     }
 
-    // Virtual host
+    // Virtual host: when a sandbox policy is active and Proton connects using checked IP
+    // literal(s), preserve the original URL hostname as virtual_host so AMQP open.hostname,
+    // TLS SNI, and TLS peer-name verification continue to use the configured host name
     if (!conn_.virtual_host_.empty()) {
         co.virtual_host(conn_.virtual_host_);
+    } else if (conn_.connect_sandbox_) {
+        co.virtual_host(conn_.parsed_url_.host);
     }
 
     // Container ID
     if (!conn_.container_id_.empty()) {
         co.container_id(conn_.container_id_);
-    }
-
-    // Reconnect
-    if (conn_.reconnect_) {
-        proton::reconnect_options ro;
-        if (conn_.max_reconnect_attempts_ > 0) {
-            ro.max_attempts(conn_.max_reconnect_attempts_);
-        }
-        if (conn_.reconnect_delay_ms_ > 0) {
-            ro.delay(proton::duration(conn_.reconnect_delay_ms_));
-        }
-        co.reconnect(ro);
     }
 
     // Apply the configured trust and client identity before the transport is opened.
@@ -277,19 +269,82 @@ void QoreAmqpConnection::Handler::on_container_startImpl(proton::container& c) {
         }
     }
 
+    std::string target_url;
+    if (conn_.connect_sandbox_) {
+        // Under a governing sandbox policy, Proton must NEVER receive a hostname: fail closed if
+        // no validated numeric IP URL is available
+        if (conn_.initial_connect_urls_.empty()) {
+            std::string err = "NETWORK-ACCESS-DENIED: no validated IP address available";
+            conn_.pushEvent("amqp-error", err);
+            {
+                std::lock_guard<std::mutex> lock(conn_.connect_mutex_);
+                if (conn_.connect_error_.empty()) {
+                    conn_.connect_error_ = err;
+                }
+                conn_.connect_cv_.broadcast();
+            }
+            c.stop();
+            return;
+        }
+        conn_.sandbox_initial_done_ = false;
+        conn_.sandbox_initial_attempts_ = 0;
+        conn_.sandbox_reconnect_idx_ = 0;
+        conn_.reconnect_denied_ = false;
+        conn_.last_transport_error_.clear();
+
+        target_url = conn_.initial_connect_urls_[0];
+        if (conn_.reconnect_) {
+            proton::reconnect_options ro;
+            if (conn_.max_reconnect_attempts_ > 0) {
+                ro.max_attempts(conn_.max_reconnect_attempts_);
+            }
+            if (conn_.reconnect_delay_ms_ > 0) {
+                ro.delay(proton::duration(conn_.reconnect_delay_ms_));
+            }
+            co.reconnect(ro);
+            // Always supply a single checked URL at a time via failover_urls (never a multi-element
+            // list, which resets Proton's failover index on update_options and defeats retry counting
+            // and delay, and never mixing failover_urls with reconnect_url)
+            co.failover_urls({target_url});
+        } else if (conn_.initial_connect_urls_.size() > 1) {
+            // Multiple checked IPs with reconnect disabled: use Proton's single-pass failover across
+            // the remaining checked numeric IP(s) only, without re-resolving the hostname or
+            // reconnecting after the initial connect succeeds
+            proton::reconnect_options ro;
+            ro.max_attempts(static_cast<int>(conn_.initial_connect_urls_.size() - 1));
+            ro.delay(proton::duration(1));
+            co.reconnect(ro);
+            co.failover_urls({target_url});
+        }
+    } else {
+        if (conn_.reconnect_) {
+            proton::reconnect_options ro;
+            if (conn_.max_reconnect_attempts_ > 0) {
+                ro.max_attempts(conn_.max_reconnect_attempts_);
+            }
+            if (conn_.reconnect_delay_ms_ > 0) {
+                ro.delay(proton::duration(conn_.reconnect_delay_ms_));
+            }
+            co.reconnect(ro);
+        }
+        target_url = conn_.parsed_url_.connect_url;
+    }
+
     {
         std::lock_guard<std::mutex> lock(conn_.wq_mutex_);
         if (conn_.closing_.load()) {
             c.stop();
             return;
         }
-        conn_.connection_ = c.connect(conn_.parsed_url_.connect_url, co);
+        conn_.connection_ = c.connect(target_url, co);
         conn_.conn_wq_ = &conn_.connection_.work_queue();
     }
 }
 
 void QoreAmqpConnection::Handler::on_connection_openImpl(proton::connection& c) {
     bool is_reconnect = conn_.was_connected_;
+    conn_.sandbox_initial_done_ = true;
+    conn_.sandbox_reconnect_idx_ = 0;
     {
         std::lock_guard<std::mutex> lock(conn_.wq_mutex_);
         if (conn_.closing_.load()) {
@@ -667,7 +722,108 @@ void QoreAmqpConnection::Handler::on_transport_errorImpl(proton::transport& t) {
         return;
     }
     std::string err = t.error().what();
+    conn_.last_transport_error_ = err;
     conn_.pushEvent("amqp-error", err);
+
+    if (conn_.connect_sandbox_) {
+        if (!conn_.reconnect_) {
+            if (conn_.sandbox_initial_done_) {
+                // Initial multi-IP fallback already opened once and reconnect is disabled:
+                // close the connection so Proton never reconnects after a subsequent disconnect
+                try {
+                    t.connection().close();
+                } catch (...) {}
+            } else {
+                ++conn_.sandbox_initial_attempts_;
+                if (conn_.sandbox_initial_attempts_ < conn_.initial_connect_urls_.size()) {
+                    proton::connection_options upd;
+                    upd.failover_urls({conn_.initial_connect_urls_[conn_.sandbox_initial_attempts_]});
+                    t.connection().update_options(upd);
+                    return;
+                }
+                // All checked initial addresses failed
+                try {
+                    t.connection().close();
+                } catch (...) {}
+            }
+        } else {
+            // Automatic reconnect under a governing sandbox policy: re-check the live policy
+            // before every attempt and supply a single validated IP URL via failover_urls()
+            if (conn_.reconnect_denied_) {
+                return;
+            }
+            bool allowed = false;
+            std::string deny_err;
+            std::vector<std::string> next_urls;
+            if (!conn_.container_thread_registered_) {
+                deny_err = "NETWORK-ACCESS-DENIED: cannot verify network sandbox policy on reconnect";
+            } else {
+                ExceptionSink xsink;
+                allowed = conn_.checkNetworkAccessWithManager(conn_.connect_sandbox_, &next_urls, &xsink);
+                if (!allowed || xsink) {
+                    allowed = false;
+                    if (xsink) {
+                        QoreValue err_val = xsink.getExceptionErr();
+                        QoreValue desc_val = xsink.getExceptionDesc();
+                        QoreStringValueHelper err_s(err_val);
+                        QoreStringValueHelper desc_s(desc_val);
+                        deny_err = std::string(err_s->c_str(), err_s->size()) + ": "
+                            + std::string(desc_s->c_str(), desc_s->size());
+                        xsink.clear();
+                    } else {
+                        deny_err = "NETWORK-ACCESS-DENIED: reconnect target denied by network security policy";
+                    }
+                }
+            }
+
+            if (!allowed || next_urls.empty()) {
+                conn_.reconnect_denied_ = true;
+                if (deny_err.empty()) {
+                    deny_err = "NETWORK-ACCESS-DENIED: no allowed address for reconnect";
+                }
+                conn_.pushEvent("amqp-error", deny_err);
+                {
+                    std::lock_guard<std::mutex> lock(conn_.connect_mutex_);
+                    conn_.connect_error_ = deny_err;
+                    conn_.connect_cv_.broadcast();
+                }
+                {
+                    std::lock_guard<std::mutex> lock(conn_.recv_mutex_);
+                    conn_.recv_cv_.broadcast();
+                }
+                {
+                    std::lock_guard<std::mutex> lock(conn_.send_mutex_);
+                    conn_.send_cv_.broadcast();
+                }
+                // Cancel automatic reconnect so Proton never dials the denied host/address
+                t.connection().close();
+                return;
+            }
+
+            // Always call update_options() with a single validated IP URL (even if the checked
+            // list is unchanged) so Proton rotates through every checked address, counts retries
+            // and applies reconnect_delay_ms properly, and never reverts to an old first-connect IP
+            size_t idx = 0;
+            bool defer_initial_error = false;
+            if (!conn_.sandbox_initial_done_) {
+                ++conn_.sandbox_initial_attempts_;
+                idx = conn_.sandbox_initial_attempts_ % next_urls.size();
+                if (conn_.sandbox_initial_attempts_ < conn_.initial_connect_urls_.size()) {
+                    defer_initial_error = true;
+                }
+            } else {
+                idx = conn_.sandbox_reconnect_idx_++ % next_urls.size();
+            }
+
+            proton::connection_options upd;
+            upd.failover_urls({next_urls[idx]});
+            t.connection().update_options(upd);
+
+            if (defer_initial_error) {
+                return;
+            }
+        }
+    }
 
     {
         std::lock_guard<std::mutex> lock(conn_.connect_mutex_);
@@ -888,6 +1044,20 @@ QoreAmqpConnection::~QoreAmqpConnection() {
     std::unique_lock<std::mutex> lk(lifecycle_mutex_);
     assert(event_thread_id_ == std::thread::id() || event_thread_id_ != std::this_thread::get_id());
     stopAndJoinLocked(lk, /*graceful_close=*/true, nullptr);
+    releaseConnectSandbox(nullptr);
+}
+
+void QoreAmqpConnection::releaseConnectSandbox(ExceptionSink* xsink) {
+    if (connect_sandbox_) {
+        if (xsink) {
+            connect_sandbox_->deref(xsink);
+        } else {
+            ExceptionSink local_xsink;
+            connect_sandbox_->deref(&local_xsink);
+        }
+        connect_sandbox_ = nullptr;
+    }
+    initial_connect_urls_.clear();
 }
 
 void QoreAmqpConnection::wakeAllWaiters(const char* connect_err) {
@@ -1077,8 +1247,9 @@ void QoreAmqpConnection::stopAndJoinLocked(std::unique_lock<std::mutex>& lk, boo
         th.join();
     }
 
-    // The event thread has ended: safe to release Proton objects and clear state
+    // The event thread has ended: safe to release Proton objects, sandbox reference, and state
     clearLinks();
+    releaseConnectSandbox(xsink);
 
     lk.lock();
     container_.reset();
@@ -1118,17 +1289,25 @@ void QoreAmqpConnection::connect(ExceptionSink* xsink) {
         closing_ = false;
     }
 
-    auto clear_connecting = [this]() {
+    auto clear_connecting = [this, xsink]() {
+        releaseConnectSandbox(xsink);
         std::lock_guard<std::mutex> lk(lifecycle_mutex_);
         connecting_ = false;
         closing_ = false;
         lifecycle_cv_.broadcast();
     };
 
-    // Check network security access
-    if (!checkNetworkAccess(xsink)) {
-        clear_connecting();
-        return;
+    // Any previous container_thread_ has been joined above; capture the governing sandbox policy
+    // and check network security access before starting a new container
+    releaseConnectSandbox(xsink);
+    QoreSandboxManagerHelper smh(QoreSandboxManagerHelper::Policy);
+    if (smh) {
+        if (!checkNetworkAccessWithManager(smh.get(), &initial_connect_urls_, xsink)) {
+            clear_connecting();
+            return;
+        }
+        connect_sandbox_ = smh.get();
+        connect_sandbox_->ref();
     }
 
     // Check certificate files in the caller's sandbox before the background thread reads them.
@@ -1141,7 +1320,6 @@ void QoreAmqpConnection::connect(ExceptionSink* xsink) {
         }
         // the restrictions of the code that created the connection were checked when it gave the files (in the
         // constructor); the file-system policy of a sandbox that governs the code that connects applies here
-        QoreSandboxManagerHelper smh(QoreSandboxManagerHelper::Policy);
         if (smh) {
             for (const auto* path : {&ssl_ca_cert_, &ssl_client_cert_, &ssl_client_key_}) {
                 if (!path->empty() && !smh->checkFilesystemAccess(path->c_str(), QSEC_READ, xsink)) {
@@ -1155,9 +1333,8 @@ void QoreAmqpConnection::connect(ExceptionSink* xsink) {
     {
         std::unique_lock<std::mutex> lk(lifecycle_mutex_);
         if (closing_.load()) {
-            connecting_ = false;
-            closing_ = false;
-            lifecycle_cv_.broadcast();
+            lk.unlock();
+            clear_connecting();
             xsink->raiseException("AMQP-CONNECTION-ERROR", "connection closed while connecting");
             return;
         }
@@ -1166,9 +1343,8 @@ void QoreAmqpConnection::connect(ExceptionSink* xsink) {
         try {
             container_ = std::make_unique<proton::container>(handler_);
         } catch (const std::exception& e) {
-            connecting_ = false;
-            closing_ = false;
-            lifecycle_cv_.broadcast();
+            lk.unlock();
+            clear_connecting();
             xsink->raiseException("AMQP-CONNECTION-ERROR",
                 "failed to create AMQP container: %s", e.what());
             return;
@@ -1178,6 +1354,12 @@ void QoreAmqpConnection::connect(ExceptionSink* xsink) {
             std::lock_guard<std::mutex> cl(connect_mutex_);
             connect_error_.clear();
         }
+        container_thread_registered_ = false;
+        reconnect_denied_ = false;
+        sandbox_initial_done_ = false;
+        sandbox_initial_attempts_ = 0;
+        sandbox_reconnect_idx_ = 0;
+        last_transport_error_.clear();
 
         try {
             container_thread_ = std::thread([this]() {
@@ -1185,6 +1367,8 @@ void QoreAmqpConnection::connect(ExceptionSink* xsink) {
                 {
                     std::lock_guard<std::mutex> barrier(lifecycle_mutex_);
                 }
+                QoreForeignThreadHelper qfth;
+                container_thread_registered_ = static_cast<bool>(qfth);
                 try {
                     container_->run();
                 } catch (const std::exception& e) {
@@ -1198,16 +1382,16 @@ void QoreAmqpConnection::connect(ExceptionSink* xsink) {
                 {
                     std::lock_guard<std::mutex> lock(connect_mutex_);
                     if (!connected_.load() && connect_error_.empty()) {
-                        connect_error_ = "connection closed";
+                        connect_error_ = !last_transport_error_.empty()
+                            ? last_transport_error_ : "connection closed";
                     }
                     connect_cv_.broadcast();
                 }
             });
         } catch (const std::exception& e) {
             container_.reset();
-            connecting_ = false;
-            closing_ = false;
-            lifecycle_cv_.broadcast();
+            lk.unlock();
+            clear_connecting();
             xsink->raiseException("AMQP-CONNECTION-ERROR",
                 "failed to start AMQP event thread: %s", e.what());
             return;
@@ -1316,12 +1500,20 @@ bool QoreAmqpConnection::checkNetworkAccess(ExceptionSink* xsink) const {
     if (!smh) {
         return true;
     }
+    return checkNetworkAccessWithManager(smh.get(), nullptr, xsink);
+}
+
+bool QoreAmqpConnection::checkNetworkAccessWithManager(QoreSandboxManager* sm,
+        std::vector<std::string>* resolved_urls, ExceptionSink* xsink) const {
+    if (!sm) {
+        return true;
+    }
 
     const std::string& host = parsed_url_.host;
     int port = parsed_url_.port;
 
     // Phase 1: preliminary hostname pattern check (pre-DNS)
-    const QoreNetworkSecurityManager& net = smh->network();
+    const QoreNetworkSecurityManager& net = sm->network();
     if (!net.checkHostname(host.c_str(), port, QSEC_NET_TCP)) {
         xsink->raiseException("NETWORK-ACCESS-DENIED",
             "access to '%s:%d' is denied by network security policy",
@@ -1345,16 +1537,51 @@ bool QoreAmqpConnection::checkNetworkAccess(ExceptionSink* xsink) const {
         return false;
     }
 
+    if (resolved_urls) {
+        resolved_urls->clear();
+    }
+    const char* scheme_prefix = parsed_url_.tls ? "amqps://" : "amqp://";
+
     // Check every resolved address; deny if any fails the security check
     for (struct addrinfo* rp = result; rp != nullptr; rp = rp->ai_next) {
-        if (!smh->checkNetworkAccess(rp->ai_addr, rp->ai_addrlen,
+        if (!sm->checkNetworkAccess(host.c_str(), rp->ai_addr, rp->ai_addrlen,
                 QSEC_NET_TCP, xsink)) {
             freeaddrinfo(result);
+            if (resolved_urls) {
+                resolved_urls->clear();
+            }
             return false;
+        }
+        if (resolved_urls && (rp->ai_family == AF_INET || rp->ai_family == AF_INET6)) {
+            char hostbuf[NI_MAXHOST];
+            if (getnameinfo(rp->ai_addr, rp->ai_addrlen, hostbuf, sizeof(hostbuf),
+                    nullptr, 0, NI_NUMERICHOST) == 0 && !std::strchr(hostbuf, '%')) {
+                std::string ip_url = scheme_prefix;
+                if (rp->ai_family == AF_INET6) {
+                    ip_url += '[';
+                    ip_url += hostbuf;
+                    ip_url += ']';
+                } else {
+                    ip_url += hostbuf;
+                }
+                ip_url += ':';
+                ip_url += port_str;
+                if (std::find(resolved_urls->begin(), resolved_urls->end(), ip_url) == resolved_urls->end()) {
+                    resolved_urls->push_back(std::move(ip_url));
+                }
+            }
         }
     }
 
     freeaddrinfo(result);
+
+    if (resolved_urls && resolved_urls->empty()) {
+        xsink->raiseException("NETWORK-ACCESS-DENIED",
+            "no dialable IP address for '%s:%d' after network security check",
+            host.c_str(), port);
+        return false;
+    }
+
     return true;
 }
 

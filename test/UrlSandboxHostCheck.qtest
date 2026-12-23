@@ -51,6 +51,10 @@ class UrlSandboxHostCheckTest inherits QUnit::Test {
         addTestCase("uppercase AMQPS enforces TLS sandbox checks", \testUppercaseAmqpsSandbox());
         addTestCase("URL credentials (ASCII specials, UTF-8, pct-encoded) and SASL override on the wire",
             \testUrlCredentialsAndOverrideOnWire());
+        addTestCase("reconnect re-checks sandbox policy and preserves virtual_host / TLS verification",
+            \testReconnectSandboxEnforcement());
+        addTestCase("multi-address DNS rebinding, scoped-only fail-closed, fallback, and reconnect rotation",
+            \testMultiAddressRebindingAndRotation());
         set_return_value(main());
     }
 
@@ -661,13 +665,13 @@ hash<auto> sub tryConnect(string url, *hash<AmqpSslOptions> ssl) {
             done.inc();
             background sub () {
                 on_exit done.dec();
-                *Socket c = s.acceptSSL(2s);
+                *Socket c = s.acceptSSL(15s);
                 if (c) {
                     try {
-                        c.recvBinary(8, 1s);
+                        c.recvBinary(8, 10s);
                         # AMQP SASL header + sasl-mechanisms [PLAIN]
                         c.send(binary("AMQP") + <03010000> + <0000001502010000005340c00801a305> + binary("PLAIN"));
-                        got = c.recvBinary(0, 1s);
+                        got = c.recvBinary(0, 10s);
                     } catch () {}
                     c.close();
                 }
@@ -685,7 +689,7 @@ hash<auto> sub tryConnect(string url, *hash<AmqpSslOptions> ssl) {
                 conn.connect();
                 conn.close();
             } catch () {}
-            done.waitForZero(5s);
+            done.waitForZero(20s);
             return got;
         };
 
@@ -716,5 +720,630 @@ hash<auto> sub tryConnect(string url, *hash<AmqpSslOptions> ssl) {
         binary want2 = <00> + binary("bob") + <00> + binary("over:ride");
         assertTrue(b2.find(want2) >= 0, "explicit SASL credentials override URL credentials");
         assertTrue(b2.find(want1) < 0, "overridden URL credentials are not sent");
+    }
+
+    testReconnectSandboxEnforcement() {
+        # Minimal AMQP 1.0 SASL ANONYMOUS + open handshake frames so Proton completes on_connection_open()
+        binary sasl_hdr_mechs = binary("AMQP") + <03010000>
+            + <0000001902010000005340c00c01a309> + binary("ANONYMOUS");
+        binary sasl_ok = <0000001002010000005344c003015000>;
+        binary amqp_open = binary("AMQP") + <00010000>
+            + <0000001402000000005310c00701a104> + binary("mock");
+        binary amqp_close = <0000000c0200000000531845>;
+
+        # Helper: start a loopback mock AMQP 1.0 server (plain or TLS); returns controls + hit counter
+        code startMockAmqp = hash<auto> sub (*SSLCertificate cert, *SSLPrivateKey key, bool reject_after_first = False) {
+            Socket srv();
+            srv.bindINET("127.0.0.1", "0", True, AF_INET);
+            srv.listen(8);
+            int port = srv.getSocketInfo().port;
+            if (cert && key) {
+                srv.setCertificate(cert);
+                srv.setPrivateKey(key);
+            }
+            Mutex ml();
+            int hits = 0;
+            bool stop = False;
+            list<binary> client_opens = ();
+            Queue drop_q();
+            Counter done();
+            done.inc();
+            background sub () {
+                on_exit done.dec();
+                while (True) {
+                    { AutoLock al(ml); if (stop) return; }
+                    *Socket c;
+                    try {
+                        c = srv.accept(25ms);
+                    } catch () {
+                        return;
+                    }
+                    if (!c) {
+                        continue;
+                    }
+                    int n;
+                    { AutoLock al(ml); n = ++hits; }
+                    if (reject_after_first && n > 1) {
+                        c.close();
+                        continue;
+                    }
+                    try {
+                        if (cert && key) {
+                            c.upgradeServerToSSL(15s);
+                        }
+                        c.recvBinary(8, 10s);
+                        c.send(sasl_hdr_mechs);
+                        c.recvBinary(0, 10s);
+                        c.send(sasl_ok);
+                        c.recvBinary(8, 10s);
+                        c.send(amqp_open);
+                        binary cli_open = c.recvBinary(0, 5s);
+                        { AutoLock al(ml); push client_opens, cli_open; }
+                        date end_w = now_us() + 20s;
+                        while (now_us() < end_w) {
+                            if (drop_q.size() > 0) {
+                                drop_q.get(1ms);
+                                break;
+                            }
+                            if (c.isDataAvailable(20ms)) {
+                                *binary f = c.recvBinary(0, 100ms);
+                                if (!f) {
+                                    break;
+                                }
+                                if (f.find(<5318>) >= 0) {
+                                    c.send(amqp_close);
+                                    break;
+                                }
+                            }
+                        }
+                    } catch () {}
+                    c.close();
+                }
+            }();
+            return {
+                "port": port,
+                "getHits": int sub () { AutoLock al(ml); return hits; },
+                "getOpens": list<binary> sub () { AutoLock al(ml); return client_opens; },
+                "drop": sub () { drop_q.push(1); },
+                "stop": sub () {
+                    { AutoLock al(ml); stop = True; }
+                    drop_q.push(1);
+                    drop_q.push(1);
+                    try { srv.close(); } catch () {}
+                    done.waitForZero(20s);
+                },
+            };
+        };
+
+        code makeReconnectProg = Program sub (SandboxManager sm) {
+            Program p(PO_NO_CHILD_PO_RESTRICTIONS);
+            p.loadModule("amqp");
+            p.setSandboxManager(sm);
+            p.parse("%modern
+AmqpConnection sub connectWithReconnect(string url, int max_attempts, *hash<AmqpSslOptions> ssl, *string vhost) {
+    hash<AmqpConnectionOptions> opts = <AmqpConnectionOptions>{
+        \"url\": url,
+        \"reconnect\": True,
+        \"reconnect_delay_ms\": 30,
+        \"max_reconnect_attempts\": max_attempts,
+    };
+    if (ssl) {
+        opts.ssl = ssl;
+    }
+    if (exists vhost) {
+        opts.virtual_host = vhost;
+    }
+    AmqpConnection c(opts);
+    c.connect();
+    return c;
+}
+", "amqp-reconnect-sandbox");
+            return p;
+        };
+
+        # 1. Policy tightened to deny target IP before reconnect: Proton MUST NOT reconnect (hits stays 1)
+        {
+            hash<auto> srv = startMockAmqp(NOTHING, NOTHING, False);
+            on_exit srv.stop();
+
+            SandboxManager sm = makeAllowAOnly();
+            Program p = makeReconnectProg(sm);
+            AmqpConnection conn = p.callFunction("connectWithReconnect",
+                sprintf("amqp://127.0.0.1:%d", srv.port), 5);
+            assertTrue(conn.isConnected(), "initial connect succeeded");
+            assertEq(1, srv.getHits(), "initial connect hit listener once");
+
+            # Deny 127.0.0.1/32 live, then drop the socket
+            sm.addNetworkDeniedIPRange("127.0.0.1/32");
+            srv.drop();
+            usleep(300ms);
+
+            assertFalse(conn.isConnected(), "connection remains disconnected after policy denial on reconnect");
+            assertEq(1, srv.getHits(), "NO reconnect packet reached server after policy denial");
+            list<auto> evs = conn.getConnectionEvents();
+            list<auto> deny_evs = select evs, ($1.event == "amqp-error" && $1.error =~ /NETWORK-ACCESS-DENIED/);
+            assertEq(1, deny_evs.size(), "exact single NETWORK-ACCESS-DENIED event recorded on denied reconnect");
+            try { conn.close(); } catch () {}
+        }
+
+        # 2. Allowed reconnect succeeds and preserves max_reconnect_attempts
+        {
+            hash<auto> srv = startMockAmqp(NOTHING, NOTHING, False);
+            on_exit srv.stop();
+
+            SandboxManager sm = makeAllowAOnly();
+            Program p = makeReconnectProg(sm);
+            AmqpConnection conn = p.callFunction("connectWithReconnect",
+                sprintf("amqp://127.0.0.1:%d", srv.port), 3);
+            assertTrue(conn.isConnected());
+            assertEq(1, srv.getHits());
+
+            srv.drop();
+            # Wait for reconnect
+            date deadline = now_us() + 15s;
+            while ((srv.getHits() < 2 || !conn.isConnected()) && now_us() < deadline) {
+                usleep(20ms);
+            }
+            usleep(50ms);
+            assertEq(2, srv.getHits(), "allowed reconnect succeeded");
+            assertTrue(conn.isConnected(), "reconnected under unchanged allow policy");
+            list<auto> evs = conn.getConnectionEvents();
+            assertTrue((select evs, $1.event == "amqp-reconnected").size() >= 1,
+                "amqp-reconnected event emitted");
+            srv.drop();
+            try { conn.close(); } catch () {}
+        }
+
+        # 3. max_reconnect_attempts is preserved when update_options() updates reconnect URL
+        {
+            hash<auto> srv = startMockAmqp(NOTHING, NOTHING, True);
+            on_exit srv.stop();
+
+            SandboxManager sm = makeAllowAOnly();
+            Program p = makeReconnectProg(sm);
+            AmqpConnection conn = p.callFunction("connectWithReconnect",
+                sprintf("amqp://127.0.0.1:%d", srv.port), 2);
+            assertEq(1, srv.getHits());
+            srv.drop();
+            date retry_deadline = now_us() + 15s;
+            while (srv.getHits() < 3 && now_us() < retry_deadline) {
+                usleep(20ms);
+            }
+            usleep(450ms);
+            assertEq(3, srv.getHits(), "max_reconnect_attempts=2 produces exactly 1 initial + 2 retries");
+            assertFalse(conn.isConnected());
+            try { conn.close(); } catch () {}
+        }
+
+        # 4. Sandboxed TLS with verify=True and virtual_host verifies peer cert across initial connect & reconnect
+        string tmpdir = tmp_location() + DirSep + sprintf("amqp-reconn-tls-%d", getpid());
+        mkdir(tmpdir, 0700);
+        on_exit {
+            foreach string f in ("k.pem", "c.pem") {
+                try { unlink(tmpdir + DirSep + f); } catch () {}
+            }
+            try { rmdir(tmpdir); } catch () {}
+        }
+        int rc;
+        backquote(sprintf("openssl req -x509 -newkey rsa:2048 -nodes -keyout %s/k.pem -out %s/c.pem "
+            "-days 1 -subj /CN=broker.test -addext 'subjectAltName=DNS:broker.test,IP:127.0.0.1' 2>/dev/null",
+            tmpdir, tmpdir), \rc);
+        if (rc == 0) {
+            SSLCertificate cert(ReadOnlyFile::readTextFile(tmpdir + DirSep + "c.pem"));
+            SSLPrivateKey key(ReadOnlyFile::readTextFile(tmpdir + DirSep + "k.pem"));
+            hash<auto> srv = startMockAmqp(cert, key, False);
+            on_exit srv.stop();
+
+            SandboxManager sm = makeAllowAOnly();
+            sm.addFilesystemAllowedPath(tmpdir, QSEC_READ);
+            Program p = makeReconnectProg(sm);
+            AmqpConnection conn = p.callFunction("connectWithReconnect",
+                sprintf("amqps://127.0.0.1:%d", srv.port), 3,
+                <AmqpSslOptions>{"ca_cert": tmpdir + DirSep + "c.pem", "verify": True},
+                "broker.test");
+            assertTrue(conn.isConnected(), "sandboxed TLS verify=True connected");
+            assertEq(1, srv.getHits());
+
+            # Reconnect while still allowed: TLS verify=True + virtual_host preserved
+            srv.drop();
+            date deadline = now_us() + 15s;
+            while ((srv.getHits() < 2 || !conn.isConnected() || srv.getOpens().size() < 2) && now_us() < deadline) {
+                usleep(20ms);
+            }
+            usleep(50ms);
+            assertEq(2, srv.getHits(), "sandboxed TLS reconnect succeeded with verify=True");
+            assertTrue(conn.isConnected());
+
+            # Verify AMQP open.hostname carried "broker.test" on both initial connect and reconnect
+            list<binary> opens = srv.getOpens();
+            assertEq(2, opens.size());
+            assertTrue(opens[0].find(binary("broker.test")) >= 0, "initial AMQP open carried virtual_host");
+            assertTrue(opens[1].find(binary("broker.test")) >= 0, "reconnected AMQP open carried virtual_host");
+
+            # Now deny 127.0.0.1/32 and drop: TLS reconnect MUST be blocked
+            sm.addNetworkDeniedIPRange("127.0.0.1/32");
+            srv.drop();
+            usleep(300ms);
+            assertEq(2, srv.getHits(), "sandboxed TLS reconnect blocked after policy denial");
+            assertFalse(conn.isConnected());
+            try { conn.close(); } catch () {}
+        }
+    }
+
+    testMultiAddressRebindingAndRotation() {
+        if (PlatformOS != "Linux") {
+            testSkip("LD_PRELOAD getaddrinfo() shim test is Linux-only");
+        }
+        int cc_rc;
+        backquote("command -v cc 2>/dev/null", \cc_rc);
+        if (cc_rc != 0) {
+            testSkip("C compiler (cc) not available for LD_PRELOAD getaddrinfo() shim");
+        }
+
+        string tmpdir = tmp_location() + DirSep + sprintf("amqp-multiip-%d-%s", getpid(), get_random_bytes(4).toHex());
+        mkdir(tmpdir, 0700);
+        on_exit {
+            foreach string f in ("shim.c", "shim.so", "child.q", "rebind_count.txt", "shift_state.txt") {
+                try { unlink(tmpdir + DirSep + f); } catch () {}
+            }
+            try { rmdir(tmpdir); } catch () {}
+        }
+
+        # Compile an LD_PRELOAD getaddrinfo() shim for four synthetic test hostnames:
+        #   rebind.test -> lookup 1: [127.0.0.1, 127.0.0.2], lookup 2+: [127.0.0.3] (tracks lookup count in file)
+        #   two.test    -> [127.0.0.2, 127.0.0.3]
+        #   shift.test  -> [127.0.0.2] while shift_state.txt != "2", else [127.0.0.3]
+        #   scoped.test -> [fe80::1%1] (link-local with scope_id=1 so getnameinfo includes '%')
+        string shim_c = '
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <netdb.h>
+#include <string.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <stdatomic.h>
+
+static atomic_int rebind_lookups = 0;
+
+static void record_rebind_lookup(int k) {
+    const char* p = getenv("AMQP_REBIND_COUNT_FILE");
+    if (!p || !*p) return;
+    FILE* f = fopen(p, "w");
+    if (f) { fprintf(f, "%d\n", k); fclose(f); }
+}
+
+int getaddrinfo(const char* h, const char* s, const struct addrinfo* hi, struct addrinfo** r) {
+    static int (*orig)(const char*, const char*, const struct addrinfo*, struct addrinfo**);
+    if (!orig) orig = dlsym(RTLD_NEXT, "getaddrinfo");
+    if (!h) return orig(h, s, hi, r);
+
+    if (strcmp(h, "rebind.test") == 0) {
+        int k = ++rebind_lookups;
+        record_rebind_lookup(k);
+        if (k > 1) return orig("127.0.0.3", s, hi, r);
+        struct addrinfo *a = NULL, *b = NULL, *e = NULL;
+        int rc = orig("127.0.0.1", s, hi, &a);
+        if (rc) return rc;
+        rc = orig("127.0.0.2", s, hi, &b);
+        if (rc) { freeaddrinfo(a); return rc; }
+        for (e = a; e->ai_next; e = e->ai_next) {}
+        e->ai_next = b;
+        *r = a;
+        return 0;
+    }
+
+    if (strcmp(h, "two.test") == 0) {
+        struct addrinfo *a = NULL, *b = NULL, *e = NULL;
+        int rc = orig("127.0.0.2", s, hi, &a);
+        if (rc) return rc;
+        rc = orig("127.0.0.3", s, hi, &b);
+        if (rc) { freeaddrinfo(a); return rc; }
+        for (e = a; e->ai_next; e = e->ai_next) {}
+        e->ai_next = b;
+        *r = a;
+        return 0;
+    }
+
+    if (strcmp(h, "shift.test") == 0) {
+        int shifted = 0;
+        const char* sf = getenv("AMQP_SHIFT_STATE_FILE");
+        if (sf && *sf) {
+            FILE* f = fopen(sf, "r");
+            if (f) {
+                int ch = fgetc(f);
+                if (ch == 50) shifted = 1;
+                fclose(f);
+            }
+        }
+        return orig(shifted ? "127.0.0.3" : "127.0.0.2", s, hi, r);
+    }
+
+    if (strcmp(h, "scoped.test") == 0) {
+        int rc = orig("fe80::1", s, hi, r);
+        if (rc == 0 && *r && (*r)->ai_family == AF_INET6 && (*r)->ai_addrlen >= sizeof(struct sockaddr_in6)) {
+            ((struct sockaddr_in6*)(*r)->ai_addr)->sin6_scope_id = 1;
+        }
+        return rc;
+    }
+
+    return orig(h, s, hi, r);
+}
+';
+        {
+            File f();
+            f.open2(tmpdir + "/shim.c", O_CREAT | O_WRONLY | O_TRUNC, 0600);
+            f.write(shim_c);
+        }
+        int build_rc;
+        string build_out = backquote(sprintf("cc -shared -fPIC -o %s/shim.so %s/shim.c -ldl 2>&1",
+            tmpdir, tmpdir), \build_rc);
+        assertEq(0, build_rc, "compiled LD_PRELOAD getaddrinfo() shim: " + build_out);
+
+        string child_q = '
+%modern
+%requires amqp
+const SaslHdrMechs = binary("AMQP") + <03010000> + <0000001902010000005340c00c01a309> + binary("ANONYMOUS");
+const SaslOk = <0000001002010000005344c003015000>;
+const AmqpOpen = binary("AMQP") + <00010000> + <0000001402000000005310c00701a104> + binary("mock");
+const AmqpClose = <0000000c0200000000531845>;
+
+hash<auto> sub startSrv(string ip, int port_in = 0) {
+    Socket s(); s.bindINET(ip, string(port_in), True, AF_INET); s.listen(16);
+    int port = s.getSocketInfo().port;
+    Mutex ml(); int hits = 0; bool stop = False; Queue drop_q(); Counter done(); done.inc();
+    background sub () {
+        on_exit done.dec();
+        while (True) {
+            { AutoLock al(ml); if (stop) return; }
+            *Socket c; try { c = s.accept(25ms); } catch () { return; }
+            if (!c) continue;
+            { AutoLock al(ml); ++hits; }
+            background sub (Socket cs) {
+                try {
+                    cs.recvBinary(8, 5s); cs.send(SaslHdrMechs); cs.recvBinary(0, 5s);
+                    cs.send(SaslOk); cs.recvBinary(8, 5s); cs.send(AmqpOpen); cs.recvBinary(0, 5s);
+                    date end_t = now_us() + 15s;
+                    while (now_us() < end_t) {
+                        if (drop_q.size() > 0) { drop_q.get(1ms); break; }
+                        if (cs.isDataAvailable(20ms)) {
+                            *binary f = cs.recvBinary(0, 100ms);
+                            if (!f) break;
+                            if (f.find(<5318>) >= 0) { cs.send(AmqpClose); break; }
+                        }
+                    }
+                } catch () {}
+                try { cs.close(); } catch () {}
+            }(c);
+        }
+    }();
+    return {
+        "port": port,
+        "hits": int sub () { AutoLock al(ml); return hits; },
+        "drop": sub () { drop_q.push(1); },
+        "stop": sub () { { AutoLock al(ml); stop = True; } drop_q.push(1); try { s.close(); } catch () {} done.waitForZero(5s); },
+    };
+}
+
+Program sub makeP(SandboxManager sm) {
+    Program p(PO_NEW_STYLE | PO_ALLOW_INJECTION);
+    p.loadModule("amqp");
+    p.setSandboxManager(sm);
+    p.parse("
+        AmqpConnection sub makeConn(string url, bool reconn, int max_att, int delay_ms) {
+            AmqpConnection c(<AmqpConnectionOptions>{
+                \"url\": url, \"reconnect\": reconn,
+                \"max_reconnect_attempts\": max_att, \"reconnect_delay_ms\": delay_ms,
+            });
+            c.connect();
+            return c;
+        }
+    ", "t");
+    return p;
+}
+
+string mode = ARGV[0];
+if (mode == "rebind_false" || mode == "rebind_true") {
+    bool reconn = (mode == "rebind_true");
+    hash<auto> srv3 = startSrv("127.0.0.3");
+    on_exit srv3.stop();
+    SandboxManager sm();
+    sm.setNetworkDefaultPolicy(False);
+    sm.addNetworkAllowedIPRange("127.0.0.1/32");
+    sm.addNetworkAllowedIPRange("127.0.0.2/32");
+    Program p = makeP(sm);
+    string err = "NONE";
+    string desc = "";
+    try {
+        AmqpConnection c = p.callFunction("makeConn", sprintf("amqp://rebind.test:%d", srv3.port), reconn, 3, 50);
+        c.close();
+    } catch (hash<ExceptionInfo> ex) {
+        err = ex.err;
+        desc = ex.desc;
+    }
+    usleep(100ms);
+    printf("RESULT err=%s hits3=%d desc=%s\n", err, srv3.hits(), desc);
+} else if (mode == "scoped_only") {
+    SandboxManager sm();
+    sm.setNetworkDefaultPolicy(True);
+    Program p = makeP(sm);
+    string err = "NONE";
+    try {
+        AmqpConnection c = p.callFunction("makeConn", "amqp://scoped.test:5672", False, 0, 50);
+        c.close();
+    } catch (hash<ExceptionInfo> ex) {
+        err = ex.err;
+    }
+    printf("RESULT err=%s\n", err);
+} else if (mode == "two_fallback_false") {
+    hash<auto> srv3 = startSrv("127.0.0.3");
+    on_exit srv3.stop();
+    SandboxManager sm();
+    sm.setNetworkDefaultPolicy(False);
+    sm.addNetworkAllowedIPRange("127.0.0.2/32");
+    sm.addNetworkAllowedIPRange("127.0.0.3/32");
+    Program p = makeP(sm);
+    AmqpConnection c = p.callFunction("makeConn", sprintf("amqp://two.test:%d", srv3.port), False, 0, 200);
+    bool connected1 = c.isConnected();
+    int hits_before = srv3.hits();
+    srv3.drop();
+    usleep(300ms);
+    bool connected_after = c.isConnected();
+    int hits_after = srv3.hits();
+    c.close();
+    printf("RESULT connected1=%y connected_after=%y hits_before=%d hits_after=%d\n",
+        connected1, connected_after, hits_before, hits_after);
+} else if (mode == "two_fallback_true") {
+    hash<auto> srv3 = startSrv("127.0.0.3");
+    on_exit srv3.stop();
+    SandboxManager sm();
+    sm.setNetworkDefaultPolicy(False);
+    sm.addNetworkAllowedIPRange("127.0.0.2/32");
+    sm.addNetworkAllowedIPRange("127.0.0.3/32");
+    Program p = makeP(sm);
+    AmqpConnection c = p.callFunction("makeConn", sprintf("amqp://two.test:%d", srv3.port), True, 3, 100);
+    bool connected1 = c.isConnected();
+    int hits1 = srv3.hits();
+    srv3.drop();
+    date dl = now_us() + 5s;
+    while ((srv3.hits() <= hits1 || !c.isConnected()) && now_us() < dl) { usleep(20ms); }
+    bool reconnected = c.isConnected();
+    int hits2 = srv3.hits();
+    c.close();
+    printf("RESULT connected1=%y reconnected=%y hits1=%d hits2=%d\n", connected1, reconnected, hits1, hits2);
+} else if (mode == "two_both_dead_bounded") {
+    hash<auto> srv3 = startSrv("127.0.0.3");
+    SandboxManager sm();
+    sm.setNetworkDefaultPolicy(False);
+    sm.addNetworkAllowedIPRange("127.0.0.2/32");
+    sm.addNetworkAllowedIPRange("127.0.0.3/32");
+    Program p = makeP(sm);
+    AmqpConnection c = p.callFunction("makeConn", sprintf("amqp://two.test:%d", srv3.port), True, 3, 120);
+    c.getConnectionEvents();
+    date t0 = now_us();
+    srv3.stop();
+    usleep(2200ms);
+    list<auto> evs1 = c.getConnectionEvents();
+    int errs1 = (select evs1, $1.event == "amqp-error").size();
+    usleep(600ms);
+    list<auto> evs2 = c.getConnectionEvents();
+    int errs2 = (select evs2, $1.event == "amqp-error").size();
+    c.close();
+    printf("RESULT errs1=%d errs2=%d elapsed=%d\n", errs1, errs2, (now_us() - t0).durationMilliseconds());
+} else if (mode == "shift_first_ip_denied") {
+    # Bind both 127.0.0.2 and 127.0.0.3 on the SAME port
+    hash<auto> srv2 = startSrv("127.0.0.2");
+    on_exit srv2.stop();
+    hash<auto> srv3 = startSrv("127.0.0.3", srv2.port);
+    on_exit srv3.stop();
+
+    SandboxManager sm();
+    sm.setNetworkDefaultPolicy(False);
+    sm.addNetworkAllowedIPRange("127.0.0.2/32");
+    sm.addNetworkAllowedIPRange("127.0.0.3/32");
+    Program p = makeP(sm);
+
+    AmqpConnection c = p.callFunction("makeConn", sprintf("amqp://shift.test:%d", srv2.port), True, 5, 80);
+    int h2_init = srv2.hits();
+    int h3_init = srv3.hits();
+
+    # Now deny first-connect IP (127.0.0.2) and shift DNS to 127.0.0.3
+    sm.addNetworkDeniedIPRange("127.0.0.2/32");
+    {
+        File sf();
+        sf.open2(ENV.AMQP_SHIFT_STATE_FILE, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+        sf.write("2");
+    }
+    srv2.drop();
+    date dl = now_us() + 5s;
+    while ((srv3.hits() < 1 || !c.isConnected()) && now_us() < dl) { usleep(20ms); }
+    usleep(100ms);
+    bool reconnected = c.isConnected();
+    int h2_after = srv2.hits();
+    int h3_after = srv3.hits();
+    c.close();
+    printf("RESULT h2_init=%d h3_init=%d h2_after=%d h3_after=%d reconnected=%y\n",
+        h2_init, h3_init, h2_after, h3_after, reconnected);
+}
+';
+        {
+            File f();
+            f.open2(tmpdir + "/child.q", O_CREAT | O_WRONLY | O_TRUNC, 0600);
+            f.write(child_q);
+        }
+
+        string qore_bin = QORE_ARGV[0];
+        code runChild = string sub (string mode) {
+            int rc;
+            string cmd = sprintf("LD_PRELOAD=%s/shim.so AMQP_REBIND_COUNT_FILE=%s/rebind_count.txt "
+                "AMQP_SHIFT_STATE_FILE=%s/shift_state.txt %s %s/child.q %s 2>&1",
+                tmpdir, tmpdir, tmpdir, qore_bin, tmpdir, mode);
+            string out = backquote(cmd, \rc);
+            assertEq(0, rc, sprintf("child mode %s exited 0 (out=%s)", mode, out));
+            return out;
+        };
+
+        # 1. B1: reconnect=False DNS rebinding -> 1 DNS lookup only, 0 hits on denied 127.0.0.3
+        {
+            try { unlink(tmpdir + "/rebind_count.txt"); } catch () {}
+            string out = runChild("rebind_false");
+            assertTrue(out.find("err=AMQP-CONNECTION-ERROR") >= 0, "rebind_false failed connect: " + out);
+            assertTrue(out.find("hits3=0") >= 0, "rebind_false NEVER connected to denied 127.0.0.3: " + out);
+            int lookups = trim(ReadOnlyFile::readTextFile(tmpdir + "/rebind_count.txt")).toInt();
+            assertEq(1, lookups, "rebind_false performed exactly 1 DNS lookup (Proton never re-resolved hostname)");
+        }
+
+        # 2. B1: reconnect=True DNS rebinding -> NETWORK-ACCESS-DENIED, 0 hits on denied 127.0.0.3
+        {
+            try { unlink(tmpdir + "/rebind_count.txt"); } catch () {}
+            string out = runChild("rebind_true");
+            assertTrue(out.find("NETWORK-ACCESS-DENIED") >= 0, "rebind_true reported NETWORK-ACCESS-DENIED: " + out);
+            assertTrue(out.find("hits3=0") >= 0, "rebind_true NEVER connected to denied 127.0.0.3: " + out);
+        }
+
+        # 3. B1b: all resolved addresses have '%' scope ID -> fail closed with NETWORK-ACCESS-DENIED
+        {
+            string out = runChild("scoped_only");
+            assertTrue(out.find("err=NETWORK-ACCESS-DENIED") >= 0, "scoped_only failed closed: " + out);
+        }
+
+        # 4. N2: reconnect=False multi-IP fallback to 2nd IP + no reconnect on disconnect
+        {
+            string out = runChild("two_fallback_false");
+            assertTrue(out.find("connected1=True") >= 0, "two_fallback_false connected on 2nd IP: " + out);
+            assertTrue(out.find("connected_after=False") >= 0, "two_fallback_false stayed disconnected after drop: " + out);
+            assertTrue(out.find("hits_before=1 hits_after=1") >= 0, "two_fallback_false did NOT reconnect: " + out);
+        }
+
+        # 5. B2: reconnect=True multi-IP first-connect fallback + auto-reconnect on 2nd IP
+        {
+            string out = runChild("two_fallback_true");
+            assertTrue(out.find("connected1=True") >= 0, "two_fallback_true connected on 2nd IP: " + out);
+            assertTrue(out.find("reconnected=True") >= 0, "two_fallback_true reconnected on 2nd IP: " + out);
+            assertTrue(out.find("hits1=1 hits2=2") >= 0, "two_fallback_true hit 2nd IP on connect and reconnect: " + out);
+        }
+
+        # 6. B2: reconnect=True both IPs dead after connect -> bounded attempts (max_attempts=3) with delay
+        {
+            string out = runChild("two_both_dead_bounded");
+            assertTrue(out.find("errs1=4") >= 0, "two_both_dead_bounded had 1 disconnect + 3 bounded retries: " + out);
+            assertTrue(out.find("errs2=0") >= 0, "two_both_dead_bounded stopped retrying after max_attempts: " + out);
+        }
+
+        # 7. B2: first-connect IP (127.0.0.2) denied later while DNS shifts to allowed 127.0.0.3
+        {
+            {
+                File sf();
+                sf.open2(tmpdir + "/shift_state.txt", O_CREAT | O_WRONLY | O_TRUNC, 0600);
+                sf.write("1");
+            }
+            string out = runChild("shift_first_ip_denied");
+            assertTrue(out.find("h2_init=1 h3_init=0") >= 0, "shift initially connected to 127.0.0.2: " + out);
+            assertTrue(out.find("h2_after=1 h3_after=1") >= 0,
+                "shift reconnected to 127.0.0.3 and NEVER dialed denied 127.0.0.2 again: " + out);
+            assertTrue(out.find("reconnected=True") >= 0, "shift reconnected cleanly: " + out);
+        }
     }
 }

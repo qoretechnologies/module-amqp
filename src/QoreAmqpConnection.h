@@ -300,6 +300,19 @@ private:
     */
     DLLLOCAL bool checkNetworkAccess(ExceptionSink* xsink) const;
 
+    //! Check network security access against a specific sandbox manager and collect checked IP connect URLs
+    /** @param sm the governing sandbox policy manager (non-null)
+        @param resolved_urls optional output vector receiving canonical scheme://ip:port URLs for the checked addresses
+        @param xsink exception sink
+        @return true if access is allowed and at least one dialable IP URL was produced (when resolved_urls is
+        non-null), false if denied or resolution failed (exception raised)
+    */
+    DLLLOCAL bool checkNetworkAccessWithManager(QoreSandboxManager* sm,
+        std::vector<std::string>* resolved_urls, ExceptionSink* xsink) const;
+
+    //! Releases any retained connect-time sandbox manager reference; called only when container_thread_ is not running
+    DLLLOCAL void releaseConnectSandbox(ExceptionSink* xsink);
+
     //! Waits on a condition with cooperative cancellation
     /** With %Qore 3.0 and later, the wait ends as soon as the thread is cancelled or its Program is interrupted;
         with an older %Qore library, cancellation is checked every QORE_IO_POLL_INTERVAL_MS
@@ -569,6 +582,19 @@ private:
     std::thread::id event_thread_id_{};
     std::unique_ptr<proton::container> container_;
     std::thread container_thread_;
+
+    // Governing sandbox policy retained across connect() and automatic reconnects;
+    // written only on the calling thread when container_thread_ is not running and
+    // released only after container_thread_ is joined
+    QoreSandboxManager* connect_sandbox_ = nullptr;
+    std::vector<std::string> initial_connect_urls_;
+    std::atomic<bool> container_thread_registered_{false};
+    // Event-thread-only state for sandboxed multi-address fallback and reconnect rotation
+    bool reconnect_denied_ = false;
+    bool sandbox_initial_done_ = false;
+    size_t sandbox_initial_attempts_ = 0;
+    size_t sandbox_reconnect_idx_ = 0;
+    std::string last_transport_error_;
 
     // Connection state (work_queue_, conn_wq_, and transport_live_ protected by wq_mutex_)
     proton::connection connection_;
