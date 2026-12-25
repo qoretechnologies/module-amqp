@@ -2567,7 +2567,7 @@ int QoreAmqpConnection::putData(pn_data_t* data, const QoreValue& val_arg, Excep
             pn_data_put_double(data, val.getAsFloat());
             return 0;
         case NT_STRING: {
-            TempEncodingHelper str(val.get<const QoreStringNode>(), QCS_UTF8, xsink);
+            QoreStringValueHelper str(val, QCS_UTF8, xsink);
             if (*xsink) {
                 return -1;
             }
