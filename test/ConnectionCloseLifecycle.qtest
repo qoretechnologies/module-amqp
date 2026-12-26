@@ -40,11 +40,15 @@ public class ConnectionCloseLifecycleTest inherits QUnit::Test {
         # Minimal AMQP 1.0 SASL ANONYMOUS + open handshake frames
         const SaslHdrMechs = binary("AMQP") + <03010000>
             + <0000001902010000005340c00c01a309> + binary("ANONYMOUS");
+        const SaslHdrPlain = binary("AMQP") + <03010000>
+            + <0000001502010000005340c00801a305> + binary("PLAIN");
         const SaslOk = <0000001002010000005344c003015000>;
+        const SaslRefused = <0000001002010000005344c003015001>;
         const AmqpOpen = binary("AMQP") + <00010000>
             + <0000001402000000005310c00701a104> + binary("mock");
         # Minimal AMQP 1.0 close performative (descriptor 0x18, empty list 0x45)
         const AmqpClose = <0000000c0200000000531845>;
+        const AmqpForced = <0000002c02000000005318c01f0100531dc01901a316> + binary("amqp:connection:forced");
         # Minimal AMQP 1.0 begin (0x11) and attach (0x12) helpers for graceful disposition drain tests
     }
 
@@ -52,6 +56,12 @@ public class ConnectionCloseLifecycleTest inherits QUnit::Test {
         addTestCase("close and delete before connect and closed twice", \testBeforeConnectAndClosedTwice());
         addTestCase("close and delete on lost connection without reconnect", \testLostConnectionNoReconnect());
         addTestCase("close and delete on reconnecting connection", \testReconnectingConnection());
+        addTestCase("default reconnect delay: close and delete return within 1s after 31s outage",
+            \testDefaultDelayLongOutageCloseAndDelete());
+        addTestCase("reconnect preserves sender/receiver/durable link names and container_id",
+            \testReconnectPreservesLinkNamesAndContainerId());
+        addTestCase("terminal closes and SASL auth refusal stop reconnect",
+            \testTerminalCloseAndAuthFailureStopReconnect());
         addTestCase("second connect after lost connection does not abort", \testSecondConnectAfterLoss());
         addTestCase("error during start cleans up event loop", \testErrorDuringStart());
         addTestCase("concurrent close while connecting", \testCloseWhileConnecting());
@@ -184,6 +194,25 @@ public class ConnectionCloseLifecycleTest inherits QUnit::Test {
             usleep(10ms);
         }
         assertFalse(conn.isConnected(), "connection reported disconnected");
+    }
+
+    #! Wait until an amqp-reconnected event arrives
+    private waitReconnected(AmqpConnection conn) {
+        date deadline = now_us() + 15s;
+        bool seen = False;
+        while (now_us() < deadline) {
+            foreach hash<auto> ev in (conn.getConnectionEvents()) {
+                if (ev.event == "amqp-reconnected") {
+                    seen = True;
+                    break;
+                }
+            }
+            if (seen) {
+                break;
+            }
+            usleep(10ms);
+        }
+        assertTrue(seen, "received amqp-reconnected event");
     }
 
     testBeforeConnectAndClosedTwice() {
@@ -829,5 +858,567 @@ public class ConnectionCloseLifecycleTest inherits QUnit::Test {
         hash<auto> ra = qa.get(10s);
         assertEq("AMQP-CONNECTION-ERROR", ra.err, "first connect() ended cleanly on close()");
         delete conn;
+    }
+
+    private binary makeAmqpCloseError(string cond) {
+        binary sym = <a3> + u8(cond.size()) + binary(cond);
+        binary err_body = <00531dc0> + u8(sym.size() + 1) + <01> + sym;
+        binary close_body = <005318c0> + u8(err_body.size() + 1) + <01> + err_body;
+        return makeAmqpFrame(close_body);
+    }
+
+    private binary encodeUint(int v) {
+        if (v == 0) {
+            return <43>;
+        }
+        if (v <= 255) {
+            return <52> + u8(v);
+        }
+        return <70> + u8((v >> 24) & 0xff) + u8((v >> 16) & 0xff) + u8((v >> 8) & 0xff) + u8(v & 0xff);
+    }
+
+    testDefaultDelayLongOutageCloseAndDelete() {
+        # Default reconnect settings (reconnect_delay_ms=1000, unlimited attempts, exponential backoff)
+        # with a 31-second outage: both close() and delete alone must cancel the backoff wait immediately
+        # and return well within 1 s (not waiting for the 32 s+ exponential backoff timer).
+        hash<auto> srv1 = startMockAmqp(False);
+        hash<auto> srv2 = startMockAmqp(False);
+
+        AmqpConnection conn_close(<AmqpConnectionOptions>{
+            "url": sprintf("amqp://127.0.0.1:%d", srv1.port),
+            "reconnect": True,
+        });
+        AmqpConnection conn_delete(<AmqpConnectionOptions>{
+            "url": sprintf("amqp://127.0.0.1:%d", srv2.port),
+            "reconnect": True,
+        });
+
+        conn_close.connect();
+        conn_delete.connect();
+        assertTrue(conn_close.isConnected());
+        assertTrue(conn_delete.isConnected());
+
+        srv1.stop();
+        srv2.stop();
+        waitDisconnected(conn_close);
+        waitDisconnected(conn_delete);
+
+        # Wait 31 s so exponential backoff reaches the 32 s+ step (1s + 2s + 4s + 8s + 16s = 31s)
+        usleep(31s);
+
+        date t0 = now_us();
+        conn_close.close();
+        int close_ms = (now_us() - t0).durationMicroseconds() / 1000;
+        assertLt(1000, close_ms, sprintf("close() after 31s outage took %d ms (must be < 1000 ms)", close_ms));
+        assertFalse(conn_close.isConnected());
+        date t1 = now_us();
+        delete conn_close;
+        int post_close_del_ms = (now_us() - t1).durationMicroseconds() / 1000;
+        assertLt(1000, post_close_del_ms, sprintf("delete after close() took %d ms (must be < 1000 ms)",
+            post_close_del_ms));
+
+        date t2 = now_us();
+        delete conn_delete;
+        int del_ms = (now_us() - t2).durationMicroseconds() / 1000;
+        assertLt(1000, del_ms, sprintf("delete alone after 31s outage took %d ms (must be < 1000 ms)", del_ms));
+    }
+
+    #! Full AMQP 1.0 loopback peer supporting OPEN container_id capture, multiple sender/receiver links,
+    #! FLOW credit, TRANSFER send/receive, DISPOSITION Accepted, and forced drops.
+    private hash<auto> startReconnectMessagingPeer() {
+        Socket srv();
+        srv.bindINET("127.0.0.1", "0", True, AF_INET);
+        srv.listen(16);
+        int port = srv.getSocketInfo().port;
+
+        Mutex ml();
+        bool stop = False;
+        int conn_no = 0;
+        list<string> container_ids = ();
+        list<list<string>> conn_links = ();
+        list<hash<auto>> sent_by_client = ();
+        Queue drop_q();
+        Counter done(1);
+
+        binary begin_frame = makeAmqpFrame(<005311c009046000004352645264>);
+
+        background sub () {
+            on_exit done.dec();
+            while (True) {
+                {
+                    AutoLock al(ml);
+                    if (stop) {
+                        return;
+                    }
+                }
+                *Socket c;
+                try {
+                    c = srv.accept(25ms);
+                } catch () {
+                    return;
+                }
+                if (!c) {
+                    continue;
+                }
+                int my_conn;
+                {
+                    AutoLock al(ml);
+                    my_conn = ++conn_no;
+                }
+                list<string> my_links = ();
+                hash<string, bool> delivered_receivers = {};
+                hash<string, string> sender_handles = {};
+                int next_delivery_id = 0;
+                try {
+                    c.recvBinary(8, 10s);
+                    c.send(SaslHdrMechs);
+                    c.recvBinary(0, 10s);
+                    c.send(SaslOk);
+                    c.recvBinary(8, 10s);
+                    c.send(AmqpOpen);
+
+                    bool sent_begin = False;
+                    binary buf = binary();
+                    date deadline = now_us() + 20s;
+
+                    while (now_us() < deadline) {
+                        {
+                            AutoLock al(ml);
+                            if (stop) {
+                                break;
+                            }
+                        }
+                        if (drop_q.size() > 0) {
+                            drop_q.get(1ms);
+                            c.send(AmqpForced);
+                            c.recvBinary(0, 100ms);
+                            break;
+                        }
+                        if (!c.isDataAvailable(15ms)) {
+                            continue;
+                        }
+                        *binary chunk = c.recvBinary(0, 100ms);
+                        if (!chunk || chunk.size() == 0) {
+                            break;
+                        }
+                        buf += chunk;
+
+                        bool closed = False;
+                        while (buf.size() >= 8) {
+                            int flen = (buf[0] << 24) | (buf[1] << 16) | (buf[2] << 8) | buf[3];
+                            if (flen < 8 || buf.size() < flen) {
+                                break;
+                            }
+                            binary frame = buf.substr(0, flen);
+                            buf = buf.substr(flen);
+                            int doff = frame[4] * 4;
+                            if (doff >= flen) {
+                                continue;
+                            }
+                            binary body = frame.substr(doff);
+                            if (body.size() < 3 || body[0] != 0x00 || body[1] != 0x53) {
+                                continue;
+                            }
+                            int desc = body[2];
+                            int pos = 3;
+                            if (pos < body.size()) {
+                                if (body[pos] == 0xc0) {
+                                    pos += 3;
+                                } else if (body[pos] == 0xd0) {
+                                    pos += 9;
+                                } else if (body[pos] == 0x45) {
+                                    pos += 1;
+                                }
+                            }
+
+                            code readStr = *string sub () {
+                                if (pos >= body.size()) {
+                                    return NOTHING;
+                                }
+                                int tc = body[pos++];
+                                if (tc == 0xa1 || tc == 0xa3) {
+                                    int nlen = body[pos++];
+                                    string rv = body.substr(pos, nlen).toString("UTF-8");
+                                    pos += nlen;
+                                    return rv;
+                                }
+                                if (tc == 0xb1 || tc == 0xb3) {
+                                    int nlen = (body[pos] << 24) | (body[pos + 1] << 16)
+                                        | (body[pos + 2] << 8) | body[pos + 3];
+                                    pos += 4;
+                                    string rv = body.substr(pos, nlen).toString("UTF-8");
+                                    pos += nlen;
+                                    return rv;
+                                }
+                                return NOTHING;
+                            };
+
+                            code readUint = *int sub () {
+                                if (pos >= body.size()) {
+                                    return NOTHING;
+                                }
+                                int tc = body[pos++];
+                                if (tc == 0x40) { return NOTHING; }
+                                if (tc == 0x43) { return 0; }
+                                if (tc == 0x52) { return body[pos++]; }
+                                if (tc == 0x70) {
+                                    int v = (body[pos] << 24) | (body[pos + 1] << 16)
+                                        | (body[pos + 2] << 8) | body[pos + 3];
+                                    pos += 4;
+                                    return v;
+                                }
+                                return NOTHING;
+                            };
+
+                            if (desc == 0x10) {
+                                # OPEN: extract container-id (field 0)
+                                *string cid = readStr();
+                                AutoLock al(ml);
+                                push container_ids, cid ?? "";
+                            } else if (desc == 0x11 && !sent_begin) {
+                                c.send(begin_frame);
+                                sent_begin = True;
+                            } else if (desc == 0x12) {
+                                # ATTACH: [name, handle, role (false=sender, true=receiver), ...]
+                                string lname = readStr() ?? "link";
+                                int handle = readUint() ?? 0;
+                                bool client_is_receiver = False;
+                                if (pos < body.size()) {
+                                    int rtc = body[pos++];
+                                    if (rtc == 0x41) {
+                                        client_is_receiver = True;
+                                    } else if (rtc == 0x56 && pos < body.size()) {
+                                        client_is_receiver = body[pos++] != 0;
+                                    }
+                                }
+                                push my_links, lname;
+
+                                binary name_enc = <a1> + u8(lname.size()) + binary(lname);
+                                binary h_enc = encodeUint(handle);
+                                if (client_is_receiver) {
+                                    # Peer attaches as sender (role=false 0x42, initial-delivery-count=0 0x43)
+                                    binary fields = name_enc + h_enc + <4240404040404043>;
+                                    binary ab = <005312c0> + u8(fields.size() + 1) + <0a> + fields;
+                                    c.send(makeAmqpFrame(ab));
+                                    delivered_receivers{string(handle)} = False;
+                                } else {
+                                    # Peer attaches as receiver (role=true 0x41) and grants credit via FLOW
+                                    binary fields = name_enc + h_enc + <41>;
+                                    binary ab = <005312c0> + u8(fields.size() + 1) + <03> + fields;
+                                    c.send(makeAmqpFrame(ab));
+                                    sender_handles{string(handle)} = lname;
+                                    # FLOW (0x13): [next-in=0, in-win=100, next-out=0, out-win=100, handle, dc=0, credit=100]
+                                    binary ff = <435264435264> + h_enc + <435264>;
+                                    binary fb = <005313c0> + u8(ff.size() + 1) + <07> + ff;
+                                    c.send(makeAmqpFrame(fb));
+                                }
+                            } else if (desc == 0x13) {
+                                # FLOW from client receiver: deliver one message "m<conn_no>.1" per receiver handle
+                                # Fields: 0:next-in, 1:in-win, 2:next-out, 3:out-win, 4:handle
+                                readUint(); readUint(); readUint(); readUint();
+                                *int handle = readUint();
+                                if (exists handle && delivered_receivers.hasKey(string(handle))
+                                        && !delivered_receivers{string(handle)}) {
+                                    delivered_receivers{string(handle)} = True;
+                                    int did = next_delivery_id++;
+                                    string tstr = sprintf("c%d-h%d", my_conn, handle);
+                                    binary dtag = <a0> + u8(tstr.size()) + binary(tstr);
+                                    binary tf = encodeUint(handle) + encodeUint(did) + dtag + <43>;
+                                    binary transfer = <005314c0> + u8(tf.size() + 1) + <04> + tf;
+                                    string mstr = sprintf("m%d.1", my_conn);
+                                    binary payload = <005377a1> + u8(mstr.size()) + binary(mstr);
+                                    c.send(makeAmqpFrame(transfer + payload));
+                                }
+                            } else if (desc == 0x14) {
+                                # TRANSFER from client sender: extract handle, delivery-id, reply Accepted
+                                int handle = readUint() ?? 0;
+                                int did = readUint() ?? 0;
+                                int vpos = body.find(<005377>);
+                                string msg_text = "";
+                                if (vpos >= 0 && vpos + 4 < body.size() && body[vpos + 3] == 0xa1) {
+                                    int slen = body[vpos + 4];
+                                    msg_text = body.substr(vpos + 5, slen).toString("UTF-8");
+                                }
+                                {
+                                    AutoLock al(ml);
+                                    push sent_by_client, {
+                                        "conn": my_conn,
+                                        "link": sender_handles{string(handle)} ?? "",
+                                        "body": msg_text,
+                                    };
+                                }
+                                # DISPOSITION (0x15): [role=true(41), first=did, last=null(40), settled=true(41), Accepted]
+                                binary df = <41> + encodeUint(did) + <404100532445>;
+                                binary db = <005315c0> + u8(df.size() + 1) + <05> + df;
+                                c.send(makeAmqpFrame(db));
+                            } else if (desc == 0x18) {
+                                c.send(AmqpClose);
+                                closed = True;
+                                break;
+                            }
+                        }
+                        if (closed) {
+                            break;
+                        }
+                    }
+                } catch () {}
+                {
+                    AutoLock al(ml);
+                    push conn_links, my_links;
+                }
+                try { c.close(); } catch () {}
+            }
+        }();
+
+        return {
+            "port": port,
+            "dropForced": sub () { drop_q.push(True); },
+            "getContainerIds": list<string> sub () {
+                AutoLock al(ml);
+                return container_ids;
+            },
+            "getConnLinks": list<list<string>> sub () {
+                AutoLock al(ml);
+                return conn_links;
+            },
+            "getSentMessages": list<hash<auto>> sub () {
+                AutoLock al(ml);
+                return sent_by_client;
+            },
+            "stop": sub () {
+                {
+                    AutoLock al(ml);
+                    stop = True;
+                }
+                drop_q.push(True);
+                try { srv.close(); } catch () {}
+                done.waitForZero(15s);
+            },
+        };
+    }
+
+    testReconnectPreservesLinkNamesAndContainerId() {
+        # Verifies B1 (sender, receiver, and durable receiver link names from before reconnect still work
+        # for send() and receive() after reconnect, and each link is opened once) and B2 (container_id
+        # generated when omitted stays identical across all reconnects).
+        hash<auto> peer = startReconnectMessagingPeer();
+        on_exit peer.stop();
+
+        AmqpConnection conn(<AmqpConnectionOptions>{
+            "url": sprintf("amqp://127.0.0.1:%d", peer.port),
+            "reconnect": True,
+            "reconnect_delay_ms": 50,
+            "max_reconnect_attempts": 5,
+        });
+        conn.connect();
+        assertTrue(conn.isConnected());
+        conn.getConnectionEvents();
+
+        string sname = conn.createSender("q1");
+        string rname = conn.createReceiver("q1");
+        string dname = conn.createDurableReceiver("t1", "sub1");
+
+        # Send and receive before reconnect
+        hash<AmqpDeliveryInfo> d1 = conn.send(sname, new AmqpMessage("before"));
+        assertTrue(d1.settled, "send before reconnect accepted");
+        *AmqpMessage rm1 = conn.receive(rname, 5000);
+        assertEq("m1.1", rm1 ? rm1.getBody() : NOTHING, "receive before reconnect");
+        *AmqpMessage dm1 = conn.receive(dname, 5000);
+        assertEq("m1.1", dm1 ? dm1.getBody() : NOTHING, "durable receive before reconnect");
+
+        # Force disconnect #1 -> reconnect #2
+        peer.dropForced();
+        waitReconnected(conn);
+        assertTrue(conn.isConnected());
+
+        # B1: original sender, receiver, and durable receiver names MUST work after reconnect
+        hash<AmqpDeliveryInfo> d2 = conn.send(sname, new AmqpMessage("after"));
+        assertTrue(d2.settled, "send after reconnect accepted using original sender name");
+        *AmqpMessage rm2 = conn.receive(rname, 5000);
+        assertEq("m2.1", rm2 ? rm2.getBody() : NOTHING, "receive after reconnect using original receiver name");
+        *AmqpMessage dm2 = conn.receive(dname, 5000);
+        assertEq("m2.1", dm2 ? dm2.getBody() : NOTHING, "durable receive after reconnect using original name");
+
+        # Force disconnect #2 -> reconnect #3 to confirm container_id stays constant across 3 connections
+        peer.dropForced();
+        waitReconnected(conn);
+        assertTrue(conn.isConnected());
+        conn.close();
+
+        # Check B1 link names sent on wire & single-open per reconnect
+        list<hash<auto>> sent = peer.getSentMessages();
+        assertEq(2, sent.size(), "peer received both messages");
+        assertEq("before", sent[0].body);
+        assertEq("after", sent[1].body);
+        assertEq(sname, sent[0].link, "first send used original sender link name");
+        assertEq(sname, sent[1].link, "post-reconnect send used the exact same sender link name");
+
+        list<list<string>> links = peer.getConnLinks();
+        assertGe(3, links.size());
+        assertEq(3, links[1].size(), "reconnected session opened each of the 3 links once (not twice)");
+
+        # Check B2: auto-generated container_id identical across all 3 connections
+        list<string> cids = peer.getContainerIds();
+        assertEq(3, cids.size(), "captured container_id on all 3 connections");
+        assertTrue(cids[0].val(), "auto-generated container_id is non-empty");
+        assertEq(cids[0], cids[1], "container_id preserved across reconnect 1 -> 2");
+        assertEq(cids[1], cids[2], "container_id preserved across reconnect 2 -> 3");
+    }
+
+    testTerminalCloseAndAuthFailureStopReconnect() {
+        # S1: server closing cleanly (no error), closing with a terminal AMQP error (amqp:not-allowed),
+        # or refusing SASL authentication on reconnect must stop reconnecting instead of looping forever.
+
+        # Helper for controlled close/SASL peer
+        code startS1Peer = hash<auto> sub (string mode) {
+            Socket srv();
+            srv.bindINET("127.0.0.1", "0", True, AF_INET);
+            srv.listen(16);
+            int port = srv.getSocketInfo().port;
+
+            Mutex ml();
+            int hits = 0;
+            bool stop = False;
+            Queue trigger();
+            Counter done(1);
+            binary not_allowed = makeAmqpCloseError("amqp:not-allowed");
+
+            background sub () {
+                on_exit done.dec();
+                while (True) {
+                    {
+                        AutoLock al(ml);
+                        if (stop) {
+                            return;
+                        }
+                    }
+                    *Socket c;
+                    try {
+                        c = srv.accept(25ms);
+                    } catch () {
+                        return;
+                    }
+                    if (!c) {
+                        continue;
+                    }
+                    int cur_hit;
+                    {
+                        AutoLock al(ml);
+                        cur_hit = ++hits;
+                    }
+                    try {
+                        c.recvBinary(8, 10s);
+                        c.send(SaslHdrMechs);
+                        c.recvBinary(0, 10s);
+                        if (mode == "auth-on-reconnect" && cur_hit >= 2) {
+                            c.send(SaslRefused);
+                            c.recvBinary(0, 100ms);
+                            c.close();
+                            continue;
+                        }
+                        c.send(SaslOk);
+                        c.recvBinary(8, 10s);
+                        c.recvBinary(0, 10s);
+                        c.send(AmqpOpen);
+                        try {
+                            trigger.get(15s);
+                        } catch () {}
+                        if (mode == "clean-close") {
+                            c.send(AmqpClose);
+                        } else if (mode == "not-allowed") {
+                            c.send(not_allowed);
+                        } else if (mode == "auth-on-reconnect") {
+                            c.send(AmqpForced);
+                        }
+                        c.recvBinary(0, 200ms);
+                    } catch () {}
+                    try { c.close(); } catch () {}
+                }
+            }();
+
+            return {
+                "port": port,
+                "trigger": sub () { trigger.push(True); },
+                "getHits": int sub () {
+                    AutoLock al(ml);
+                    return hits;
+                },
+                "stop": sub () {
+                    {
+                        AutoLock al(ml);
+                        stop = True;
+                    }
+                    trigger.push(True);
+                    try { srv.close(); } catch () {}
+                    done.waitForZero(15s);
+                },
+            };
+        };
+
+        # 1. Clean remote close (no error) -> stops at 1 connection
+        {
+            hash<auto> p = startS1Peer("clean-close");
+            on_exit p.stop();
+            AmqpConnection conn(<AmqpConnectionOptions>{
+                "url": sprintf("amqp://127.0.0.1:%d", p.port),
+                "reconnect": True,
+                "reconnect_delay_ms": 50,
+                "max_reconnect_attempts": 0,
+            });
+            conn.connect();
+            assertTrue(conn.isConnected());
+            p.trigger();
+            waitDisconnected(conn);
+            usleep(500ms);
+            assertEq(1, p.getHits(), "clean remote close without error does not reconnect");
+            assertFalse(conn.isConnected());
+            conn.close();
+        }
+
+        # 2. Terminal AMQP error (amqp:not-allowed) -> stops at 1 connection
+        {
+            hash<auto> p = startS1Peer("not-allowed");
+            on_exit p.stop();
+            AmqpConnection conn(<AmqpConnectionOptions>{
+                "url": sprintf("amqp://127.0.0.1:%d", p.port),
+                "reconnect": True,
+                "reconnect_delay_ms": 50,
+                "max_reconnect_attempts": 0,
+            });
+            conn.connect();
+            assertTrue(conn.isConnected());
+            p.trigger();
+            waitDisconnected(conn);
+            usleep(500ms);
+            assertEq(1, p.getHits(), "amqp:not-allowed remote close does not reconnect");
+            assertFalse(conn.isConnected());
+            conn.close();
+        }
+
+        # 3. SASL login refused on reconnect -> stops after that single failed reconnect attempt (2 hits total)
+        {
+            hash<auto> p = startS1Peer("auth-on-reconnect");
+            on_exit p.stop();
+            AmqpConnection conn(<AmqpConnectionOptions>{
+                "url": sprintf("amqp://127.0.0.1:%d", p.port),
+                "reconnect": True,
+                "reconnect_delay_ms": 50,
+                "max_reconnect_attempts": 0,
+            });
+            conn.connect();
+            assertTrue(conn.isConnected());
+            p.trigger();
+            waitDisconnected(conn);
+            # Wait for reconnect attempt 1 (hit #2) to be refused and confirm no further retries occur
+            date deadline = now_us() + 5s;
+            while (now_us() < deadline && p.getHits() < 2) {
+                usleep(20ms);
+            }
+            assertEq(2, p.getHits(), "one reconnect attempt reached server and saw SASL refusal");
+            usleep(600ms);
+            assertEq(2, p.getHits(), "SASL refusal on reconnect stopped further retries");
+            assertFalse(conn.isConnected());
+            conn.close();
+        }
     }
 }

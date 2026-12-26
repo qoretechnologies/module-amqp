@@ -4,6 +4,14 @@
 
     @tableofcontents
 
+    @section amqp_v1_1_2 amqp Module Version 1.1.2
+    - replaced Qpid Proton's uncancellable proactor reconnect timer with a cancellable exponential-backoff loop in
+      @ref Qore::Amqp::AmqpConnection "AmqpConnection" so @ref Qore::Amqp::AmqpConnection::close() "close()" and
+      destroying a connection return promptly even after a long outage, while preserving sender and receiver link
+      names, receiver options, and the container ID across reconnects and stopping on clean remote closes, terminal
+      AMQP connection errors, and SASL authentication failures
+      (<a href="https://github.com/qoretechnologies/qore/issues/9873">qore#9873</a>)
+
     @section amqp_v1_1_1 amqp Module Version 1.1.1
     - string values of any length are sent in AMQP message data in all execution modes
 

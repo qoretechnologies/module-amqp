@@ -524,6 +524,10 @@ private:
     */
     DLLLOCAL void closeReceiverLink(const std::string& name, const std::string& addr, bool durable);
 
+    //! Releases the Proton objects of a dropped connection between reconnect runs (keeps link_registry_,
+    //! was_connected_, container_id_, and connect_sandbox_)
+    DLLLOCAL void clearProtonStateForReconnect();
+
     //! Releases the Proton objects of the connection; called when the event thread has ended
     DLLLOCAL void clearLinks();
 
@@ -580,8 +584,20 @@ private:
     bool connecting_ = false;
     bool stopping_ = false;
     std::thread::id event_thread_id_{};
-    std::unique_ptr<proton::container> container_;
+    // Tracks on_container_startImpl() so stopAndJoinLocked() never calls container::stop()
+    // concurrently with container::connect(), and on_container_startImpl() never calls
+    // container::connect() after closing_ is set (never held across any Proton call).
+    // Also protects container_ lifetime across reconnect runs in container_thread_.
+    enum class ContainerStartState { NotStarted, Starting, Started, Skipped };
+    std::mutex container_op_mutex_;
+    std::condition_variable container_op_cv_;
+    ContainerStartState container_start_state_ = ContainerStartState::NotStarted;
+    std::shared_ptr<proton::container> container_;
     std::thread container_thread_;
+
+    // Cancellable reconnect backoff wait (replaces Proton's uncancellable proactor reconnect timer)
+    std::mutex reconnect_mutex_;
+    std::condition_variable reconnect_cv_;
 
     // Governing sandbox policy retained across connect() and automatic reconnects;
     // written only on the calling thread when container_thread_ is not running and
@@ -589,12 +605,17 @@ private:
     QoreSandboxManager* connect_sandbox_ = nullptr;
     std::vector<std::string> initial_connect_urls_;
     std::atomic<bool> container_thread_registered_{false};
-    // Event-thread-only state for sandboxed multi-address fallback and reconnect rotation
+    // Event-thread-only per-run and reconnect state
+    std::string current_connect_url_;
+    bool run_opened_ = false;
+    bool run_clean_remote_close_ = false;
+    bool run_connection_error_ = false;
+    bool run_transport_error_ = false;
+    bool run_terminal_error_ = false;
+    bool suppress_connect_error_ = false;
+    bool suppress_transport_error_event_ = false;
     bool reconnect_denied_ = false;
-    bool sandbox_closed_ = false;
     bool disconnected_event_pushed_ = false;
-    bool sandbox_initial_done_ = false;
-    size_t sandbox_initial_attempts_ = 0;
     size_t sandbox_reconnect_idx_ = 0;
     std::string last_transport_error_;
 
@@ -677,11 +698,17 @@ private:
 
     // Link registry for reconnection recovery
     struct LinkInfo {
+        std::string name;
         std::string address;
         bool is_sender;
         bool is_durable = false;
         std::string subscription_name;
-        // Store serializable options for re-creation
+        // Serializable receiver options preserved across reconnects
+        bool shared = false;
+        bool global = false;
+        std::string selector;
+        int credit_window = 0;
+        bool auto_accept = false;
     };
     std::mutex registry_mutex_;
     std::vector<LinkInfo> link_registry_;
