@@ -57,6 +57,7 @@ public class AmqpIntegrationTest inherits QUnit::Test {
 
         # Send/receive basics
         addTestCase("send and receive string", \testSendReceiveString());
+        addTestCase("send and receive short strings", \testSendReceiveShortStrings());
         addTestCase("send and receive binary", \testSendReceiveBinary());
         addTestCase("send and receive hash", \testSendReceiveHash());
         addTestCase("send and receive list", \testSendReceiveList());
@@ -198,6 +199,29 @@ public class AmqpIntegrationTest inherits QUnit::Test {
         *AmqpMessage msg = conn.receive(receiver, 10s);
         @assert(msg);
         assertEq("Hello, AMQP!", msg.getBody());
+    }
+
+    testSendReceiveShortStrings() {
+        # string values of different lengths, to be run in all execution modes
+        list<string> bodies = ("a", "abcdef", "abcdefg", "\u00e9", "");
+        string addr = getUniqueAddress();
+        AmqpConnection conn = getConnection();
+        on_exit conn.close();
+
+        string sender = conn.createSender(addr);
+        string receiver = conn.createReceiver(addr);
+
+        foreach string body in (bodies) {
+            conn.send(sender, new AmqpMessage(body));
+            *AmqpMessage msg = conn.receive(receiver, 10s);
+            @assert(msg);
+            auto got = msg.getBody();
+            if (body == "") {
+                assertTrue(got == "" || !exists got, "empty short-string body round-trips");
+            } else {
+                assertEq(body, got, sprintf("short string body of %d bytes", body.size()));
+            }
+        }
     }
 
     testSendReceiveBinary() {

@@ -38,7 +38,7 @@ QoreNamespace AmqpNs("Qore::Amqp");
 
 extern "C" DLLEXPORT void amqp_qore_module_desc(QoreModuleInfo& mod_info) {
     mod_info.name = "amqp";
-    mod_info.version = "1.0.0";
+    mod_info.version = "1.1.1";
     mod_info.desc = "Qore AMQP 1.0 module";
     mod_info.author = "Qore Technologies, s.r.o.";
     mod_info.url = "https://github.com/qoretechnologies/module-amqp";
@@ -89,12 +89,20 @@ static QoreValue AmqpConnection_debugReleaseEventThread(QoreObject* self, QoreAm
     return QoreValue();
 }
 
+static QoreValue AmqpConnection_debugCloseOnEventThread(QoreObject* self, QoreAmqpConnection* conn,
+        const QoreListNode* args, RuntimeConfig& runtime_cfg, ExceptionSink* xsink) {
+    conn->debugCloseOnEventThread(xsink);
+    return QoreValue();
+}
+
 static void add_debug_methods(QoreClass* cls) {
     cls->addMethod("debugHoldEventThread", (q_method_t)AmqpConnection_debugHoldEventThread, Public, QCF_NO_FLAGS,
         QDOM_DEFAULT, nothingTypeInfo);
     cls->addMethod("debugWaitPendingWork", (q_method_t)AmqpConnection_debugWaitPendingWork, Public, QCF_NO_FLAGS,
         QDOM_DEFAULT, nothingTypeInfo, 1, bigIntTypeInfo, QORE_PARAM_NO_ARG, "count");
     cls->addMethod("debugReleaseEventThread", (q_method_t)AmqpConnection_debugReleaseEventThread, Public,
+        QCF_NO_FLAGS, QDOM_DEFAULT, nothingTypeInfo);
+    cls->addMethod("debugCloseOnEventThread", (q_method_t)AmqpConnection_debugCloseOnEventThread, Public,
         QCF_NO_FLAGS, QDOM_DEFAULT, nothingTypeInfo);
 }
 #endif

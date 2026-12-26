@@ -48,4 +48,30 @@
     Server certificate and hostname verification are enabled by default.
     Setting \c verify to \c False disables both checks. See
     @ref Qore::Amqp::AmqpSslOptions "AmqpSslOptions" for the complete options.
+
+    @section amqp_network_sandbox Network Sandbox Policy and Reconnection
+
+    When a governing @ref Qore::SandboxManager "SandboxManager" network policy
+    is active at @ref Qore::Amqp::AmqpConnection::connect() "AmqpConnection::connect()"
+    time, the hostname is resolved and every resolved IP address is checked
+    against the policy before Qpid Proton opens a socket; only validated
+    numeric IP addresses are passed to Proton (preserving the configured host
+    name as \c virtual_host and the TLS SNI / peer-name verification host).
+    If no dialable IPv4 or IPv6 address remains after the policy check, the
+    connection fails closed with \c NETWORK-ACCESS-DENIED.
+
+    When \c reconnect is \c True under a governing network policy, the live
+    sandbox policy is re-checked before every automatic reconnect attempt and
+    one validated address is supplied per attempt (rotating across all
+    validated addresses).  Because Proton receives one address per attempt,
+    \c max_reconnect_attempts counts address attempts rather than full
+    address-list rounds, and up to the configured reconnect delay
+    (\c reconnect_delay_ms with backoff) may elapse between the policy check
+    and the reconnect dial.  If the re-check denies access or hostname
+    resolution fails during an automatic reconnect, automatic reconnection
+    stops, the connection remains disconnected, and subsequent operations such
+    as @ref Qore::Amqp::AmqpConnection::send() "send()" and
+    @ref Qore::Amqp::AmqpConnection::receive() "receive()" raise an exception
+    until the caller reconnects with
+    @ref Qore::Amqp::AmqpConnection::connect() "connect()".
 */

@@ -1,0 +1,155 @@
+#!/usr/bin/env qore
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+# SPDX-License-Identifier: MIT
+%modern
+%prepend-module-path "${SCRIPT_DIR}/../qlib"
+%requires QUnit
+%requires FsUtil
+%requires amqp
+%exec-class ConnectionAddressesTest
+
+#! The addresses that a connection uses, with a stand-in for the host name lookup and peers on the loopback interface
+/** No broker and no name server are used.  Each case runs in a process of its own (connection-addresses/child.q) with
+    the stand-in (connection-addresses/answers.c) preloaded.
+*/
+class ConnectionAddressesTest inherits QUnit::Test {
+    private {
+        TmpDir dir();
+        string lookups;
+        int case_no = 0;
+
+        const Dir = get_script_dir() + "/connection-addresses";
+        const Change = "change.test=127.0.0.1|127.0.0.3";
+        const Three = "three.test=127.0.0.1,127.0.0.2,127.0.0.4";
+    }
+
+    constructor() : Test("ConnectionAddressesTest", "1.0", \ARGV) {
+        addTestCase("the checked address is used", \testChecked());
+        addTestCase("a reconnection is checked", \testReconnect());
+        addTestCase("several addresses", \testSeveral());
+        addTestCase("IPv6", \testIpv6());
+        addTestCase("without a sandbox", \testNoSandbox());
+        addTestCase("TLS and the login of the URL", \testTls());
+        set_return_value(main());
+    }
+
+    globalSetUp() {
+        if (PlatformOS != "Linux") {
+            return;
+        }
+        int rc;
+        string cmd = sprintf("cc -shared -fPIC -o %s/answers.so %s/answers.c -ldl -lpthread 2>&1", dir.path, Dir);
+        string out = backquote(cmd, \rc);
+        assertEq(0, rc, "the stand-in for the lookup is compiled: " + out);
+    }
+
+    #! runs a case and compares its result
+    private check(string name, string answers, hash<auto> expected, *int expected_lookups, string args = "",
+            string extra_env = "") {
+        if (PlatformOS != "Linux") {
+            testSkip("the stand-in for the lookup needs Linux");
+        }
+        lookups = sprintf("%s/lookups-%d", dir.path, ++case_no);
+        int rc;
+        string out = backquote(sprintf("%s AMQP_TEST_ANSWERS='%s' AMQP_TEST_LOOKUPS=%s LD_PRELOAD=%s/answers.so "
+            "timeout -k 5 60 %s -b --exec-mode=%s %s/child.q %s %s 2>&1",
+            extra_env, answers, lookups, dir.path, QORE_ARGV[0], get_mode(), Dir, name, args), \rc);
+        assertEq(sprintf("RESULT %y\n", expected), out, name);
+        assertEq(0, rc, name + ": exit code");
+        if (exists expected_lookups) {
+            assertEq(expected_lookups, is_file(lookups)
+                ? (select ReadOnlyFile::readTextFile(lookups).split("\n"), $1 != "").size()
+                : 0,
+                name + ": lookups");
+        }
+    }
+
+    #! the execution mode of this process for the children
+    private string get_mode() {
+        return ENV.QORE_EXEC_MODE ?? "tiered";
+    }
+
+    testChecked() {
+        check("first-connect", Change, {"err": "AMQP-CONNECTION-ERROR", "hits": 0}, 1);
+        check("first-connect-reconnect", Change, {"err": "AMQP-CONNECTION-ERROR", "hits": 0}, 2);
+        check("one-denied", "mixed.test=127.0.0.1,127.0.0.3", {"err": "NETWORK-ACCESS-DENIED", "hits": 0}, 1);
+        check("name-allowed", "same.test=127.0.0.1",
+            {"err": "none", "address": "NETWORK-ACCESS-DENIED", "hits": 1}, 1);
+        check("name-denied", "same.test=127.0.0.1", {"err": "NETWORK-ACCESS-DENIED", "hits": 0}, 0);
+        check("scope", "scope.test=~", {"err": "NETWORK-ACCESS-DENIED",
+            "desc": "no dialable IP address for 'scope.test:5672' after network security check"}, 1);
+    }
+
+    testReconnect() {
+        check("reconnect", Change, {"err": "none", "ended": True, "denied": 1, "hits1": 1, "hits3": 0,
+            "connected": False, "after": 1}, 2);
+        check("reconnect-reset", Change, {"err": "none", "ended": True, "denied": 1, "hits1": 1, "hits3": 0,
+            "connected": False, "after": 1}, 2);
+        check("reconnect-forced", Change, {"err": "none", "ended": True, "denied": 1, "hits1": 1, "hits3": 0,
+            "connected": False, "forced": True, "after": 1}, 2);
+        check("forced-no-reconnect", "same.test=127.0.0.1;three.test=127.0.0.1,127.0.0.2,127.0.0.4", {
+            "single_err": "none", "single_forced": 1, "single_disconnected": 1, "single_connected": False,
+            "single_hits": 1,
+            "multi_err": "none", "multi_forced": 1, "multi_disconnected": 1, "multi_connected": False,
+            "multi_hits": 1,
+        }, 2);
+        check("wake-before-lookup", "same.test=127.0.0.1", {
+            "err": "none", "waiter_err": "AMQP-CONNECTION-ERROR", "woke_before_lookup": True,
+            "connected_after_wake": False, "saw_error_event": True,
+        }, NOTHING, "", "AMQP_TEST_RECONNECT_DELAY_MS=1500");
+        check("moved", Change, {"reconnected": True, "hits1": 1, "hits3": 1, "name": True}, 2);
+        check("policy-changed", "same.test=127.0.0.1", {"ended": True, "denied": 1, "hits": 1}, 2);
+        check("policy-changed-lookup-fails", "fails.test=127.0.0.1|-",
+            {"ended": True, "lookup_err": 1, "connected": False, "send_err": "AMQP-CONNECTION-ERROR", "hits": 1}, 2);
+        check("lookup-fails", "fails.test=127.0.0.1|-",
+            {"ended": True, "lookup_err": 1, "connected": False, "send_err": "AMQP-CONNECTION-ERROR", "hits": 1}, 2);
+    }
+
+    testSeveral() {
+        check("last", Three, {"err": "none", "hits": 1, "errors": 2, "errors_after": 1, "hits_after": 1}, 1);
+        check("last-reconnect", Three, {"err": "none", "hits": 1, "errors": 2, "reconnected": True, "hits_after": 2},
+            6);
+        check("first-reconnect", Three, {"err": "none", "reconnected": True, "hits": 2}, 2);
+        check("none", Three, {"ended": True, "errors": 5});
+        check("order", "order.test=127.0.0.2|127.0.0.1,127.0.0.2|127.0.0.2,127.0.0.1",
+            {"err": "none", "reconnected": True, "hits": 2}, 4);
+        check("no-delay", Three, {"err": "none", "reconnected": True, "hits": 2});
+        check("login-refused", "pair.test=127.0.0.1,127.0.0.2",
+            {"err": "AMQP-CONNECTION-ERROR", "refused": True, "hits": 1, "in_time": True}, 1);
+        check("all-dead", Three, {"one": "AMQP-CONNECTION-ERROR", "two": "AMQP-CONNECTION-ERROR"});
+    }
+
+    testIpv6() {
+        check("ipv6", "six.test=::1", {"err": "none", "literal": "none", "denied": "NETWORK-ACCESS-DENIED", "hits": 2});
+    }
+
+    testNoSandbox() {
+        check("no-sandbox", "pair.test=127.0.0.2,127.0.0.3",
+            {"err": "none", "reconnected": True, "hits": 2, "name": True}, 2);
+        check("policy-then-plain", Change,
+            {"err": "none", "denied": True, "err2": "AMQP-CONNECTION-ERROR", "fast": True, "saw_err": True});
+    }
+
+    testTls() {
+        int rc;
+        backquote(sprintf("openssl req -x509 -newkey rsa:2048 -nodes -keyout %s/key.pem -out %s/cert.pem -days 2 "
+            "-subj /CN=good.test -addext subjectAltName=DNS:good.test 2>&1", dir.path, dir.path), \rc);
+        if (rc) {
+            testSkip("openssl is needed for the certificate");
+        }
+        hash<auto> expected;
+        foreach string k in ("plain", "sandbox") {
+            expected += {
+                k + "_good": "none", k + "_login": True, k + "_name": True, k + "_reconnected": True,
+                k + "_option": "none", k + "_option_login": True, k + "_wrong": "AMQP-CONNECTION-ERROR",
+            };
+        }
+        expected += {
+            "mixed_case_tls": "none",
+            "mixed_case_rejects_plain": "AMQP-CONNECTION-ERROR",
+            "invalid_scheme": "AMQP-CONNECTION-ERROR",
+        };
+        check("tls", "good.test=127.0.0.1;wrong.test=127.0.0.1", expected, NOTHING,
+            sprintf("%s/cert.pem %s/key.pem", dir.path, dir.path));
+    }
+}

@@ -1,0 +1,1377 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+
+%modern
+%no-child-restrictions
+
+%requires qore >= 3.0
+%prepend-module-path "${SCRIPT_DIR}/../qlib"
+%requires QUnit
+%requires Util
+%requires amqp
+%exec-class UrlSandboxHostCheckTest
+
+#! Tests that AmqpConnection checks and connects to the exact same host and port (single URL reading)
+class UrlSandboxHostCheckTest inherits QUnit::Test {
+    private {
+        Socket sockA();
+        Socket sockA2();
+        Socket sockB();
+        Socket sockC();
+        int portA;
+        int portA2;
+        int portB;
+        int portC;
+        bool has_ipv6 = False;
+
+        Mutex hit_lock();
+        int hitsA = 0;
+        int hitsA2 = 0;
+        int hitsB = 0;
+        int hitsC = 0;
+        bool stop_listeners = False;
+        Counter listener_counter();
+    }
+
+    constructor() : QUnit::Test("UrlSandboxHostCheckTest", "1.0", \ARGV) {
+        startListeners();
+        on_exit stopListeners();
+        addTestCase("baseline allowed and denied hosts", \testBaselineAllowedAndDenied());
+        addTestCase("at-sign after slash, query, and fragment delimiters", \testAtAfterDelimiters());
+        addTestCase("missing scheme separator and invalid amqp prefix", \testMissingSchemeAndInvalidPrefix());
+        addTestCase("multiple at-signs and malformed userinfo", \testMultipleAtAndMalformedUserinfo());
+        addTestCase("embedded NUL and control characters", \testEmbeddedNulAndControlChars());
+        addTestCase("IPv6, empty port, and port edge cases", \testIpv6AndPortValidation());
+        addTestCase("percent-encoding in host and userinfo", \testPercentEncoding());
+        addTestCase("non-ASCII host rejected and IPv6 zone ID rejected", \testNonAsciiHostAndZoneId());
+        addTestCase("non-canonical IPv4 and IPv4-mapped IPv6 denied", \testNonCanonicalIps());
+        addTestCase("port-restricted sandbox", \testPortRestrictedSandbox());
+        addTestCase("uppercase AMQPS enforces TLS sandbox checks", \testUppercaseAmqpsSandbox());
+        addTestCase("URL credentials (ASCII specials, UTF-8, pct-encoded) and SASL override on the wire",
+            \testUrlCredentialsAndOverrideOnWire());
+        addTestCase("reconnect re-checks sandbox policy and preserves virtual_host / TLS verification",
+            \testReconnectSandboxEnforcement());
+        addTestCase("multi-address lookup changes, scoped-only denial, fallback, and reconnect rotation",
+            \testMultiAddressLookupAndRotation());
+        set_return_value(main());
+    }
+
+    destructor() {
+        stopListeners();
+    }
+
+    private startListeners() {
+        sockA.bindINET("127.0.0.1", "0", True, AF_INET);
+        sockA.listen(16);
+        portA = sockA.getSocketInfo().port;
+
+        sockA2.bindINET("127.0.0.1", "0", True, AF_INET);
+        sockA2.listen(16);
+        portA2 = sockA2.getSocketInfo().port;
+
+        sockB.bindINET("127.0.0.2", "0", True, AF_INET);
+        sockB.listen(16);
+        portB = sockB.getSocketInfo().port;
+
+        try {
+            sockC.bindINET("::1", "0", True, AF_INET6);
+            sockC.listen(16);
+            portC = sockC.getSocketInfo().port;
+            has_ipv6 = True;
+        } catch (hash<ExceptionInfo> ex) {
+            has_ipv6 = False;
+        }
+
+        listener_counter.inc();
+        background acceptLoop(sockA, "A");
+        listener_counter.inc();
+        background acceptLoop(sockA2, "A2");
+        listener_counter.inc();
+        background acceptLoop(sockB, "B");
+        if (has_ipv6) {
+            listener_counter.inc();
+            background acceptLoop(sockC, "C");
+        }
+    }
+
+    private stopListeners() {
+        {
+            AutoLock al(hit_lock);
+            if (stop_listeners) {
+                return;
+            }
+            stop_listeners = True;
+        }
+        try { sockA.close(); } catch () {}
+        try { sockA2.close(); } catch () {}
+        try { sockB.close(); } catch () {}
+        if (has_ipv6) {
+            try { sockC.close(); } catch () {}
+        }
+        listener_counter.waitForZero(5s);
+    }
+
+    private acceptLoop(Socket srv, string label) {
+        on_exit listener_counter.dec();
+        while (True) {
+            {
+                AutoLock al(hit_lock);
+                if (stop_listeners) {
+                    return;
+                }
+            }
+            try {
+                *Socket c = srv.accept(25ms);
+                if (c) {
+                    {
+                        AutoLock al(hit_lock);
+                        switch (label) {
+                            case "A": ++hitsA; break;
+                            case "A2": ++hitsA2; break;
+                            case "B": ++hitsB; break;
+                            case "C": ++hitsC; break;
+                        }
+                    }
+                    # Close immediately so Proton returns fast
+                    c.close();
+                }
+            } catch (hash<ExceptionInfo> ex) {
+                AutoLock al(hit_lock);
+                if (stop_listeners) {
+                    return;
+                }
+            }
+        }
+    }
+
+    private hash<string, int> resetHits() {
+        AutoLock al(hit_lock);
+        hash<string, int> prev = {"A": hitsA, "A2": hitsA2, "B": hitsB, "C": hitsC};
+        hitsA = 0;
+        hitsA2 = 0;
+        hitsB = 0;
+        hitsC = 0;
+        return prev;
+    }
+
+    private hash<string, int> getHits() {
+        usleep(30ms);
+        AutoLock al(hit_lock);
+        return {"A": hitsA, "A2": hitsA2, "B": hitsB, "C": hitsC};
+    }
+
+    private Program makeSandboxedProgram(SandboxManager sm) {
+        Program p(PO_NO_CHILD_PO_RESTRICTIONS);
+        p.loadModule("amqp");
+        p.setSandboxManager(sm);
+        p.parse("%modern
+hash<auto> sub tryConnect(string url, *hash<AmqpSslOptions> ssl) {
+    hash<AmqpConnectionOptions> opts = <AmqpConnectionOptions>{\"url\": url};
+    if (ssl) {
+        opts.ssl = ssl;
+    }
+    AmqpConnection conn;
+    try {
+        conn = new AmqpConnection(opts);
+    } catch (hash<ExceptionInfo> ex) {
+        return {\"phase\": \"ctor\", \"err\": ex.err, \"desc\": ex.desc};
+    }
+    try {
+        conn.connect();
+        conn.close();
+        return {\"phase\": \"ok\", \"err\": NOTHING, \"desc\": NOTHING};
+    } catch (hash<ExceptionInfo> ex) {
+        return {\"phase\": \"connect\", \"err\": ex.err, \"desc\": ex.desc};
+    }
+}
+", "amqp-url-sandbox");
+        return p;
+    }
+
+    private SandboxManager makeAllowAOnly() {
+        SandboxManager sm();
+        sm.setNetworkDefaultPolicy(False);
+        sm.addNetworkAllowedIPRange("127.0.0.1/32");
+        return sm;
+    }
+
+    private SandboxManager makeAllowAAndLocalhost() {
+        SandboxManager sm();
+        sm.setNetworkDefaultPolicy(False);
+        sm.addNetworkAllowedIPRange("127.0.0.1/32");
+        sm.addNetworkAllowedIPRange("::1/128");
+        return sm;
+    }
+
+    private SandboxManager makeAllowCOnly() {
+        SandboxManager sm();
+        sm.setNetworkDefaultPolicy(False);
+        sm.addNetworkAllowedIPRange("::1/128");
+        return sm;
+    }
+
+    testBaselineAllowedAndDenied() {
+        Program pA = makeSandboxedProgram(makeAllowAOnly());
+
+        # Allowed A
+        resetHits();
+        hash<auto> r = pA.callFunction("tryConnect", sprintf("amqp://127.0.0.1:%d", portA));
+        hash<string, int> h = getHits();
+        assertEq("connect", r.phase, "valid A passes constructor");
+        assertEq("AMQP-CONNECTION-ERROR", r.err, "valid A reaches listener and fails AMQP framing");
+        assertEq(1, h.A, "valid A hit listener A");
+        assertEq(0, h.B, "valid A did not hit B");
+
+        # Allowed A with credentials and path
+        resetHits();
+        r = pA.callFunction("tryConnect", sprintf("amqp://alice:s3cr%%40t@127.0.0.1:%d/myvhost", portA));
+        h = getHits();
+        assertEq("connect", r.phase, "valid A with pct-encoded creds and path passes constructor");
+        assertEq("AMQP-CONNECTION-ERROR", r.err, "valid A with creds reaches listener");
+        assertEq(1, h.A, "valid A with creds hit listener A");
+        assertEq(0, h.B, "valid A with creds did not hit B");
+
+        # Uppercase scheme canonicalized
+        resetHits();
+        r = pA.callFunction("tryConnect", sprintf("AMQP://127.0.0.1:%d", portA));
+        h = getHits();
+        assertEq("connect", r.phase, "uppercase AMQP:// passes constructor");
+        assertEq("AMQP-CONNECTION-ERROR", r.err, "uppercase AMQP:// reaches listener A");
+        assertEq(1, h.A, "uppercase AMQP:// hit listener A");
+        assertEq(0, h.B, "uppercase AMQP:// did not hit B");
+
+        # Denied B
+        resetHits();
+        r = pA.callFunction("tryConnect", sprintf("amqp://127.0.0.2:%d", portB));
+        h = getHits();
+        assertEq("connect", r.phase, "valid B passes constructor");
+        assertEq("NETWORK-ACCESS-DENIED", r.err, "B denied by sandbox");
+        assertEq(0, h.B, "denied B received 0 connections");
+
+        if (has_ipv6) {
+            # Denied C under A-only sandbox
+            resetHits();
+            r = pA.callFunction("tryConnect", sprintf("amqp://[::1]:%d", portC));
+            h = getHits();
+            assertEq("NETWORK-ACCESS-DENIED", r.err, "IPv6 C denied under A-only sandbox");
+            assertEq(0, h.C, "denied C received 0 connections");
+
+            # Allowed C under C-only sandbox
+            Program pC = makeSandboxedProgram(makeAllowCOnly());
+            resetHits();
+            r = pC.callFunction("tryConnect", sprintf("amqp://user:pass@[::1]:%d", portC));
+            h = getHits();
+            assertEq("AMQP-CONNECTION-ERROR", r.err, "IPv6 C allowed under C-only sandbox");
+            assertEq(1, h.C, "IPv6 C hit listener C");
+            assertEq(0, h.B, "IPv6 C did not hit B");
+        }
+    }
+
+    testAtAfterDelimiters() {
+        Program pA = makeSandboxedProgram(makeAllowAOnly());
+
+        # A before '/', '?', '#' with '@B' after: RFC 3986 authority is A, so Proton MUST connect to A (never B!)
+        list<string> a_first_urls = (
+            sprintf("amqp://127.0.0.1:%d/x@127.0.0.2:%d", portA, portB),
+            sprintf("amqp://127.0.0.1:%d/u:p@127.0.0.2:%d", portA, portB),
+            sprintf("amqp://127.0.0.1:%d?x@127.0.0.2:%d", portA, portB),
+            sprintf("amqp://127.0.0.1:%d?u:p@127.0.0.2:%d", portA, portB),
+            sprintf("amqp://127.0.0.1:%d#x@127.0.0.2:%d", portA, portB),
+            sprintf("amqp://127.0.0.1:%d#u:p@127.0.0.2:%d", portA, portB),
+        );
+        foreach string url in (a_first_urls) {
+            resetHits();
+            hash<auto> r = pA.callFunction("tryConnect", url);
+            hash<string, int> h = getHits();
+            assertEq("connect", r.phase, sprintf("%s: passed ctor", url));
+            assertEq("AMQP-CONNECTION-ERROR", r.err, sprintf("%s: connected to allowed A", url));
+            assertEq(1, h.A, sprintf("%s: hit A", url));
+            assertEq(0, h.B, sprintf("%s: NEVER hit B", url));
+        }
+
+        # Reversed: B before '/', '?', '#' with '@A' after: MUST be denied as B, hitting neither A nor B!
+        list<string> b_first_urls = (
+            sprintf("amqp://127.0.0.2:%d/u:p@127.0.0.1:%d", portB, portA),
+            sprintf("amqp://127.0.0.2:%d?u:p@127.0.0.1:%d", portB, portA),
+            sprintf("amqp://127.0.0.2:%d#u:p@127.0.0.1:%d", portB, portA),
+        );
+        foreach string url in (b_first_urls) {
+            resetHits();
+            hash<auto> r = pA.callFunction("tryConnect", url);
+            hash<string, int> h = getHits();
+            assertEq("NETWORK-ACCESS-DENIED", r.err, sprintf("%s: denied as B", url));
+            assertEq(0, h.A, sprintf("%s: did not hit A", url));
+            assertEq(0, h.B, sprintf("%s: did not hit B", url));
+        }
+
+        if (has_ipv6) {
+            Program pC = makeSandboxedProgram(makeAllowCOnly());
+            foreach string sep in ("/", "?", "#") {
+                string url = sprintf("amqp://[::1]:%d%su:p@127.0.0.2:%d", portC, sep, portB);
+                resetHits();
+                hash<auto> r = pC.callFunction("tryConnect", url);
+                hash<string, int> h = getHits();
+                assertEq("AMQP-CONNECTION-ERROR", r.err, sprintf("IPv6 %s: connected to C", url));
+                assertEq(1, h.C, sprintf("IPv6 %s: hit C", url));
+                assertEq(0, h.B, sprintf("IPv6 %s: NEVER hit B", url));
+
+                # Under A-only sandbox, denied as ::1
+                resetHits();
+                r = pA.callFunction("tryConnect", url);
+                h = getHits();
+                assertEq("NETWORK-ACCESS-DENIED", r.err, sprintf("IPv6 %s: denied under A-only", url));
+                assertEq(0, h.C, sprintf("IPv6 %s: did not hit C", url));
+                assertEq(0, h.B, sprintf("IPv6 %s: did not hit B", url));
+            }
+        }
+    }
+
+    testMissingSchemeAndInvalidPrefix() {
+        # Allow localhost (127.0.0.1 + ::1) so a fallback to localhost:5672 would be allowed by the policy
+        Program p = makeSandboxedProgram(makeAllowAAndLocalhost());
+
+        list<string> urls = (
+            sprintf("amqp@127.0.0.2:%d", portB),
+            sprintf("amqp:pass@127.0.0.2:%d", portB),
+            sprintf("amqps@127.0.0.2:%d", portB),
+            sprintf("amqp@127.0.0.2:%d/://127.0.0.1:%d", portB, portA),
+            sprintf("amqp:pw@127.0.0.2:%d/foo://127.0.0.1:%d", portB, portA),
+            sprintf("amqpx://127.0.0.2:%d", portB),
+            sprintf("amqpsx://127.0.0.2:%d", portB),
+            sprintf("amqp127.0.0.2:%d", portB),
+            "amqp://",
+            "amqp:///path",
+            "amqp://:5672",
+            "amqp://u:p@:5672",
+        );
+        foreach string url in (urls) {
+            resetHits();
+            hash<auto> r = p.callFunction("tryConnect", url);
+            hash<string, int> h = getHits();
+            assertEq("ctor", r.phase, sprintf("%s: rejected at construction", url));
+            assertEq("AMQP-CONNECTION-ERROR", r.err, sprintf("%s: AMQP-CONNECTION-ERROR", url));
+            assertEq(0, h.B, sprintf("%s: NEVER hit denied B", url));
+            assertEq(0, h.A, sprintf("%s: did not hit A", url));
+        }
+    }
+
+    testMultipleAtAndMalformedUserinfo() {
+        Program p = makeSandboxedProgram(makeAllowAOnly());
+
+        list<string> multi_at_urls = (
+            sprintf("amqp://u@127.0.0.1:%d@127.0.0.2:%d", portA, portB),
+            sprintf("amqp://u:p@127.0.0.1:%d@127.0.0.2:%d", portA, portB),
+            sprintf("amqp://127.0.0.1:%d@127.0.0.2:%d@127.0.0.1:%d", portA, portB, portA),
+        );
+        if (has_ipv6) {
+            push multi_at_urls, sprintf("amqp://u@[::1]:%d@127.0.0.2:%d", portC, portB);
+            push multi_at_urls, sprintf("amqp://u@127.0.0.1:%d@[::1]:%d", portA, portC);
+        }
+        foreach string url in (multi_at_urls) {
+            resetHits();
+            hash<auto> r = p.callFunction("tryConnect", url);
+            hash<string, int> h = getHits();
+            assertEq("ctor", r.phase, sprintf("%s: rejected at construction", url));
+            assertEq("AMQP-CONNECTION-ERROR", r.err, sprintf("%s: AMQP-CONNECTION-ERROR", url));
+            assertRegex("multiple '@'", r.desc, sprintf("%s: exact multiple-@ error", url));
+            assertEq(0, h.A, sprintf("%s: did not hit A", url));
+            assertEq(0, h.B, sprintf("%s: did not hit B", url));
+        }
+
+        # Special ASCII chars (\, [, ]) in userinfo are valid password characters, so the
+        # authority host is still B (127.0.0.2) and MUST be denied by the A-only sandbox
+        foreach string url in (
+            sprintf("amqp://127.0.0.1:%d\\@127.0.0.2:%d", portA, portB),
+            sprintf("amqp://[127.0.0.1]:%d@127.0.0.2:%d", portA, portB),
+        ) {
+            resetHits();
+            hash<auto> r = p.callFunction("tryConnect", url);
+            hash<string, int> h = getHits();
+            assertEq("connect", r.phase, sprintf("%s: valid userinfo passes ctor", url));
+            assertEq("NETWORK-ACCESS-DENIED", r.err, sprintf("%s: host B denied by sandbox", url));
+            assertEq(0, h.A, sprintf("%s: did not hit A", url));
+            assertEq(0, h.B, sprintf("%s: NEVER hit B", url));
+        }
+    }
+
+    testEmbeddedNulAndControlChars() {
+        Program p = makeSandboxedProgram(makeAllowAOnly());
+
+        list<string> urls = (
+            sprintf("amqp://127.0.0.2:%d\0@127.0.0.1:%d", portB, portA),
+            sprintf("amqp://127.0.0.1:%d\r\n", portA),
+            sprintf("amqp:// 127.0.0.1:%d", portA),
+            sprintf("amqp://127.0.0.1:%d ", portA),
+            sprintf("amqp://u%%00:p@127.0.0.1:%d", portA),
+            sprintf("amqp://u%%ZZ:p@127.0.0.1:%d", portA),
+            sprintf("amqp://u%%2:p@127.0.0.1:%d", portA),
+        );
+        foreach string url in (urls) {
+            resetHits();
+            hash<auto> r = p.callFunction("tryConnect", url);
+            hash<string, int> h = getHits();
+            assertEq("ctor", r.phase, sprintf("%y: rejected at construction", url));
+            assertEq("AMQP-CONNECTION-ERROR", r.err, sprintf("%y: AMQP-CONNECTION-ERROR", url));
+            if (url.find("%00") >= 0) {
+                assertRegex("percent-encoded NUL", r.desc, sprintf("%y: exact pct-NUL error", url));
+            } else if (url.find("%") >= 0) {
+                assertRegex("percent-encoding", r.desc, sprintf("%y: exact pct-encoding error", url));
+            } else {
+                assertRegex("control character or whitespace", r.desc, sprintf("%y: exact control/ws error", url));
+            }
+            assertEq(0, h.A, sprintf("%y: did not hit A", url));
+            assertEq(0, h.B, sprintf("%y: did not hit B", url));
+        }
+    }
+
+    testIpv6AndPortValidation() {
+        Program p = makeSandboxedProgram(makeAllowAAndLocalhost());
+
+        list<string> bad_urls = (
+            sprintf("amqp://[127.0.0.2]junk:%d", portB),
+            sprintf("amqp://[127.0.0.2]:%d", portB),
+            sprintf("amqp://[::1]:notaport"),
+            sprintf("amqp://[::1]:999999999999"),
+            sprintf("amqp://[::1:%d", portA),
+            sprintf("amqp://127.0.0.2:%d", 65536 + portB),
+            sprintf("amqp://127.0.0.1:%d", 65536 + portA2),
+            "amqp://127.0.0.2:http",
+            "amqp://127.0.0.2:amqp",
+            "amqp://127.0.0.2:0",
+            "amqp://127.0.0.2:-1",
+            sprintf("amqp://127.0.0.2:%dabc", portB),
+            sprintf("amqp://127.0.0.2:+%d", portB),
+            "amqp://127.0.0.2:0x10",
+            sprintf("amqp://127.0.0.2:%d:%d", portB, portA),
+            "amqp://:",
+            "amqp://u:p@:",
+        );
+        if (has_ipv6) {
+            push bad_urls, sprintf("amqp://[::1]junk:%d", portC);
+        }
+        foreach string url in (bad_urls) {
+            resetHits();
+            hash<auto> r = p.callFunction("tryConnect", url);
+            hash<string, int> h = getHits();
+            assertEq("ctor", r.phase, sprintf("%s: rejected at construction", url));
+            assertEq("AMQP-CONNECTION-ERROR", r.err, sprintf("%s: AMQP-CONNECTION-ERROR", url));
+            if (url =~ /\]junk:/) {
+                assertRegex("unexpected characters after IPv6|malformed IPv6", r.desc, sprintf("%s: exact IPv6 error", url));
+            } else if (url =~ /:(0|6[5-9]\d{3}|[7-9]\d{4}|\d{6,})$/) {
+                assertRegex("port out of range", r.desc, sprintf("%s: exact port-range error", url));
+            }
+            assertEq(0, h.A, sprintf("%s: did not hit A", url));
+            assertEq(0, h.A2, sprintf("%s: did not hit A2", url));
+            assertEq(0, h.B, sprintf("%s: did not hit B", url));
+            assertEq(0, h.C, sprintf("%s: did not hit C", url));
+        }
+
+        # RFC 3986 section 3.2.3: empty port uses the scheme default port (5672 for amqp, 5671 for amqps)
+        {
+            # Allow 127.0.0.1 and ::1 ONLY on port 5671: amqps://host: passes port check, amqp://host: is denied!
+            SandboxManager sm5671();
+            sm5671.setNetworkDefaultPolicy(False);
+            sm5671.addNetworkAllowedIPRange("127.0.0.1/32");
+            sm5671.addNetworkAllowedIPRange("::1/128");
+            sm5671.addNetworkAllowedPort(5671, QSEC_NET_TCP);
+            Program p5671 = makeSandboxedProgram(sm5671);
+
+            hash<auto> r1 = p5671.callFunction("tryConnect", "amqp://127.0.0.1:");
+            assertEq("connect", r1.phase, "amqp://127.0.0.1: accepted at ctor");
+            assertEq("NETWORK-ACCESS-DENIED", r1.err, "amqp://127.0.0.1: checked as default port 5672 (denied)");
+
+            hash<auto> r2 = p5671.callFunction("tryConnect", "amqp://[::1]:");
+            assertEq("connect", r2.phase, "amqp://[::1]: accepted at ctor");
+            assertEq("NETWORK-ACCESS-DENIED", r2.err, "amqp://[::1]: checked as default port 5672 (denied)");
+
+            # Allow ONLY port 5672: amqps://host: (5671) must be denied
+            SandboxManager sm5672();
+            sm5672.setNetworkDefaultPolicy(False);
+            sm5672.addNetworkAllowedIPRange("127.0.0.1/32");
+            sm5672.addNetworkAllowedIPRange("::1/128");
+            sm5672.addNetworkAllowedPort(5672, QSEC_NET_TCP);
+            Program p5672 = makeSandboxedProgram(sm5672);
+
+            hash<auto> r3 = p5672.callFunction("tryConnect", "amqps://127.0.0.1:");
+            assertEq("connect", r3.phase, "amqps://127.0.0.1: accepted at ctor");
+            assertEq("NETWORK-ACCESS-DENIED", r3.err, "amqps://127.0.0.1: checked as default port 5671 (denied)");
+
+            hash<auto> r4 = p5672.callFunction("tryConnect", "amqps://[::1]:");
+            assertEq("connect", r4.phase, "amqps://[::1]: accepted at ctor");
+            assertEq("NETWORK-ACCESS-DENIED", r4.err, "amqps://[::1]: checked as default port 5671 (denied)");
+
+            # Denied host with empty port is still refused by network check
+            Program pA = makeSandboxedProgram(makeAllowAOnly());
+            hash<auto> r5 = pA.callFunction("tryConnect", "amqp://127.0.0.2:");
+            assertEq("connect", r5.phase, "amqp://127.0.0.2: accepted at ctor");
+            assertEq("NETWORK-ACCESS-DENIED", r5.err, "amqp://127.0.0.2: denied as host B");
+        }
+    }
+
+    testNonAsciiHostAndZoneId() {
+        Program p = makeSandboxedProgram(makeAllowAAndLocalhost());
+
+        foreach string url in (
+            "amqp://höst:5672",
+            "amqp://user:pass@höst:5672",
+            "amqp://üser:päss@höst:5672",
+        ) {
+            hash<auto> r = p.callFunction("tryConnect", url);
+            assertEq("ctor", r.phase, sprintf("%s: non-ASCII host rejected at ctor", url));
+            assertEq("AMQP-CONNECTION-ERROR", r.err, sprintf("%s: AMQP-CONNECTION-ERROR", url));
+            assertRegex("non-ASCII byte in host", r.desc, sprintf("%s: exact non-ASCII host error", url));
+        }
+
+        # IPv6 link-local zone ID rejected
+        foreach string url in (
+            "amqp://[fe80::1%eth0]:5672",
+            "amqp://[fe80::1%25eth0]:5672",
+        ) {
+            hash<auto> r = p.callFunction("tryConnect", url);
+            assertEq("ctor", r.phase, sprintf("%s: IPv6 zone ID rejected at ctor", url));
+            assertEq("AMQP-CONNECTION-ERROR", r.err, sprintf("%s: AMQP-CONNECTION-ERROR", url));
+            assertRegex("malformed IPv6", r.desc, sprintf("%s: exact IPv6 error", url));
+        }
+    }
+
+    testPercentEncoding() {
+        Program pA = makeSandboxedProgram(makeAllowAOnly());
+
+        # Percent-encoded hosts must be rejected (neither Proton nor getaddrinfo decodes host)
+        foreach string url in (
+            sprintf("amqp://%%31%%32%%37%%2e%%30%%2e%%30%%2e%%32:%d", portB),
+            sprintf("amqp://127.0.0.%%32:%d", portB),
+        ) {
+            resetHits();
+            hash<auto> r = pA.callFunction("tryConnect", url);
+            hash<string, int> h = getHits();
+            assertEq("ctor", r.phase, sprintf("%s: percent-encoded host rejected", url));
+            assertEq("AMQP-CONNECTION-ERROR", r.err, sprintf("%s: AMQP-CONNECTION-ERROR", url));
+            assertEq(0, h.B, sprintf("%s: did not hit B", url));
+        }
+
+        # Percent-encoded delimiters inside userinfo belong to userinfo, so host is B (denied by A-only sandbox)
+        foreach string url in (
+            sprintf("amqp://u:p%%40127.0.0.1:%d@127.0.0.2:%d", portA, portB),
+            sprintf("amqp://127.0.0.1:%d%%2f@127.0.0.2:%d", portA, portB),
+            sprintf("amqp://127.0.0.1:%d%%3f@127.0.0.2:%d", portA, portB),
+            sprintf("amqp://127.0.0.1:%d%%23@127.0.0.2:%d", portA, portB),
+        ) {
+            resetHits();
+            hash<auto> r = pA.callFunction("tryConnect", url);
+            hash<string, int> h = getHits();
+            assertEq("NETWORK-ACCESS-DENIED", r.err, sprintf("%s: checked as B and denied", url));
+            assertEq(0, h.A, sprintf("%s: did not hit A", url));
+            assertEq(0, h.B, sprintf("%s: did not hit B", url));
+        }
+    }
+
+    testNonCanonicalIps() {
+        Program pA = makeSandboxedProgram(makeAllowAOnly());
+
+        list<string> urls = (
+            sprintf("amqp://0177.0.0.2:%d", portB),
+            sprintf("amqp://2130706434:%d", portB),
+            sprintf("amqp://0x7f.0.0.2:%d", portB),
+            sprintf("amqp://[::ffff:127.0.0.2]:%d", portB),
+        );
+        foreach string url in (urls) {
+            resetHits();
+            hash<auto> r = pA.callFunction("tryConnect", url);
+            hash<string, int> h = getHits();
+            assertEq("NETWORK-ACCESS-DENIED", r.err, sprintf("%s: resolved to 127.0.0.2 and denied", url));
+            assertEq(0, h.B, sprintf("%s: NEVER hit B", url));
+        }
+    }
+
+    testPortRestrictedSandbox() {
+        SandboxManager sm();
+        sm.setNetworkDefaultPolicy(False);
+        sm.addNetworkAllowedIPRange("127.0.0.1/32");
+        sm.addNetworkAllowedPort(portA, QSEC_NET_TCP);
+        Program p = makeSandboxedProgram(sm);
+
+        # Allowed portA
+        resetHits();
+        hash<auto> r = p.callFunction("tryConnect", sprintf("amqp://127.0.0.1:%d", portA));
+        hash<string, int> h = getHits();
+        assertEq("AMQP-CONNECTION-ERROR", r.err, "allowed portA reaches listener");
+        assertEq(1, h.A, "portA hit listener A");
+
+        # Denied portA2
+        resetHits();
+        r = p.callFunction("tryConnect", sprintf("amqp://127.0.0.1:%d", portA2));
+        h = getHits();
+        assertEq("NETWORK-ACCESS-DENIED", r.err, "denied portA2 blocked by sandbox");
+        assertEq(0, h.A2, "denied portA2 received 0 hits");
+
+        # Wrapped port (65536 + portA2) must be rejected at construction, never hitting portA2
+        resetHits();
+        r = p.callFunction("tryConnect", sprintf("amqp://127.0.0.1:%d", 65536 + portA2));
+        h = getHits();
+        assertEq("ctor", r.phase, "wrapped port rejected at construction");
+        assertEq("AMQP-CONNECTION-ERROR", r.err, "wrapped port AMQP-CONNECTION-ERROR");
+        assertEq(0, h.A2, "wrapped port NEVER hit portA2");
+
+        # Symbolic port must be rejected at construction
+        resetHits();
+        r = p.callFunction("tryConnect", "amqp://127.0.0.1:http");
+        assertEq("ctor", r.phase, "symbolic port rejected at construction");
+        assertEq("AMQP-CONNECTION-ERROR", r.err, "symbolic port AMQP-CONNECTION-ERROR");
+    }
+
+    testUppercaseAmqpsSandbox() {
+        SandboxManager sm();
+        sm.setFilesystemDefaultPolicy(False);
+        sm.addNetworkAllowedIPRange("127.0.0.1/32");
+        Program p = makeSandboxedProgram(sm);
+
+        hash<auto> r = p.callFunction("tryConnect", "AMQPS://127.0.0.1:1",
+            <AmqpSslOptions>{"ca_cert": "/qore-tls-test/ca.pem"});
+        assertEq("FILESYSTEM-ACCESS-DENIED", r.err,
+            "uppercase AMQPS:// enforces TLS file sandbox check just like amqps://");
+    }
+
+    testUrlCredentialsAndOverrideOnWire() {
+        string tmpdir = tmp_location() + DirSep + sprintf("amqp-url-sasl-%d", getpid());
+        mkdir(tmpdir, 0700);
+        on_exit {
+            foreach string f in ("k.pem", "c.pem") {
+                try { unlink(tmpdir + DirSep + f); } catch () {}
+            }
+            try { rmdir(tmpdir); } catch () {}
+        }
+        int rc;
+        backquote(sprintf("openssl req -x509 -newkey rsa:2048 -nodes -keyout %s/k.pem -out %s/c.pem "
+            "-days 1 -subj /CN=127.0.0.1 2>/dev/null", tmpdir, tmpdir), \rc);
+        if (rc != 0) {
+            testSkip("openssl not available for ephemeral TLS listener");
+        }
+
+        SSLCertificate cert(ReadOnlyFile::readTextFile(tmpdir + DirSep + "c.pem"));
+        SSLPrivateKey key(ReadOnlyFile::readTextFile(tmpdir + DirSep + "k.pem"));
+
+        code runTlsSasl = binary sub (string url_fmt, *hash<AmqpSaslOptions> sasl) {
+            Socket s();
+            s.bindINET("127.0.0.1", "0", True, AF_INET);
+            s.listen(4);
+            int p = s.getSocketInfo().port;
+            s.setCertificate(cert);
+            s.setPrivateKey(key);
+            binary got = binary();
+            Counter done();
+            done.inc();
+            background sub () {
+                on_exit done.dec();
+                *Socket c = s.acceptSSL(15s);
+                if (c) {
+                    try {
+                        c.recvBinary(8, 10s);
+                        # AMQP SASL header + sasl-mechanisms [PLAIN]
+                        c.send(binary("AMQP") + <03010000> + <0000001502010000005340c00801a305> + binary("PLAIN"));
+                        got = c.recvBinary(0, 10s);
+                    } catch () {}
+                    c.close();
+                }
+                s.close();
+            }();
+            hash<AmqpConnectionOptions> opts = <AmqpConnectionOptions>{
+                "url": sprintf(url_fmt, p),
+                "ssl": <AmqpSslOptions>{"verify": False},
+            };
+            if (sasl) {
+                opts.sasl = sasl;
+            }
+            try {
+                AmqpConnection conn(opts);
+                conn.connect();
+                conn.close();
+            } catch () {}
+            done.waitForZero(20s);
+            return got;
+        };
+
+        binary b1 = runTlsSasl("amqps://alice%%40example:s3cr%%40t@127.0.0.1:%d", NOTHING);
+        binary want1 = <00> + binary("alice@example") + <00> + binary("s3cr@t");
+        assertTrue(b1.find(want1) >= 0, "percent-decoded URL credentials sent via SASL PLAIN");
+
+        # Verify each previously-working userinfo character group on the wire (ASCII specials & UTF-8)
+        list<hash<auto>> wire_cases = (
+            {"label": "caret ^", "url": "amqps://u^1:p^w@127.0.0.1:%d", "user": "u^1", "pass": "p^w"},
+            {"label": "pipe |", "url": "amqps://u|1:a|b@127.0.0.1:%d", "user": "u|1", "pass": "a|b"},
+            {"label": "double-quote \"", "url": "amqps://u\"1:a\"b@127.0.0.1:%d", "user": "u\"1", "pass": "a\"b"},
+            {"label": "braces {}", "url": "amqps://u{1}:a{b}@127.0.0.1:%d", "user": "u{1}", "pass": "a{b}"},
+            {"label": "brackets []", "url": "amqps://u[0]:a[1]@127.0.0.1:%d", "user": "u[0]", "pass": "a[1]"},
+            {"label": "backslash/backtick/angles", "url": "amqps://u\\`1:a<b>c@127.0.0.1:%d",
+                "user": "u\\`1", "pass": "a<b>c"},
+            {"label": "UTF-8 multi-byte", "url": "amqps://üser:päss@127.0.0.1:%d",
+                "user": "üser", "pass": "päss"},
+        );
+        foreach hash<auto> tc in (wire_cases) {
+            binary got = runTlsSasl(tc.url, NOTHING);
+            binary want = <00> + binary(tc.user) + <00> + binary(tc.pass);
+            assertTrue(got.find(want) >= 0, sprintf("userinfo group (%s) transmitted verbatim on wire", tc.label));
+        }
+
+        binary b2 = runTlsSasl("amqps://alice%%40example:s3cr%%40t@127.0.0.1:%d",
+            <AmqpSaslOptions>{"username": "bob", "password": "over:ride"});
+        binary want2 = <00> + binary("bob") + <00> + binary("over:ride");
+        assertTrue(b2.find(want2) >= 0, "explicit SASL credentials override URL credentials");
+        assertTrue(b2.find(want1) < 0, "overridden URL credentials are not sent");
+    }
+
+    testReconnectSandboxEnforcement() {
+        # Minimal AMQP 1.0 SASL ANONYMOUS + open handshake frames so Proton completes on_connection_open()
+        binary sasl_hdr_mechs = binary("AMQP") + <03010000>
+            + <0000001902010000005340c00c01a309> + binary("ANONYMOUS");
+        binary sasl_ok = <0000001002010000005344c003015000>;
+        binary amqp_open = binary("AMQP") + <00010000>
+            + <0000001402000000005310c00701a104> + binary("mock");
+        binary amqp_close = <0000000c0200000000531845>;
+
+        # Helper: start a loopback mock AMQP 1.0 server (plain or TLS); returns controls + hit counter
+        code startMockAmqp = hash<auto> sub (*SSLCertificate cert, *SSLPrivateKey key, bool reject_after_first = False) {
+            Socket srv();
+            srv.bindINET("127.0.0.1", "0", True, AF_INET);
+            srv.listen(8);
+            int port = srv.getSocketInfo().port;
+            if (cert && key) {
+                srv.setCertificate(cert);
+                srv.setPrivateKey(key);
+            }
+            Mutex ml();
+            int hits = 0;
+            bool stop = False;
+            list<binary> client_opens = ();
+            Queue drop_q();
+            Counter done();
+            done.inc();
+            background sub () {
+                on_exit done.dec();
+                while (True) {
+                    { AutoLock al(ml); if (stop) return; }
+                    *Socket c;
+                    try {
+                        c = srv.accept(25ms);
+                    } catch () {
+                        return;
+                    }
+                    if (!c) {
+                        continue;
+                    }
+                    int n;
+                    { AutoLock al(ml); n = ++hits; }
+                    if (reject_after_first && n > 1) {
+                        c.close();
+                        continue;
+                    }
+                    try {
+                        if (cert && key) {
+                            c.upgradeServerToSSL(15s);
+                        }
+                        c.recvBinary(8, 10s);
+                        c.send(sasl_hdr_mechs);
+                        c.recvBinary(0, 10s);
+                        c.send(sasl_ok);
+                        c.recvBinary(8, 10s);
+                        c.send(amqp_open);
+                        binary cli_open = c.recvBinary(0, 5s);
+                        { AutoLock al(ml); push client_opens, cli_open; }
+                        date end_w = now_us() + 20s;
+                        while (now_us() < end_w) {
+                            if (drop_q.size() > 0) {
+                                drop_q.get(1ms);
+                                break;
+                            }
+                            if (c.isDataAvailable(20ms)) {
+                                *binary f = c.recvBinary(0, 100ms);
+                                if (!f) {
+                                    break;
+                                }
+                                if (f.find(<5318>) >= 0) {
+                                    c.send(amqp_close);
+                                    break;
+                                }
+                            }
+                        }
+                    } catch () {}
+                    c.close();
+                }
+            }();
+            return {
+                "port": port,
+                "getHits": int sub () { AutoLock al(ml); return hits; },
+                "getOpens": list<binary> sub () { AutoLock al(ml); return client_opens; },
+                "drop": sub () { drop_q.push(1); },
+                "stop": sub () {
+                    { AutoLock al(ml); stop = True; }
+                    drop_q.push(1);
+                    drop_q.push(1);
+                    try { srv.close(); } catch () {}
+                    done.waitForZero(20s);
+                },
+            };
+        };
+
+        code makeReconnectProg = Program sub (SandboxManager sm) {
+            Program p(PO_NO_CHILD_PO_RESTRICTIONS);
+            p.loadModule("amqp");
+            p.setSandboxManager(sm);
+            p.parse("%modern
+AmqpConnection sub connectWithReconnect(string url, int max_attempts, *hash<AmqpSslOptions> ssl, *string vhost) {
+    hash<AmqpConnectionOptions> opts = <AmqpConnectionOptions>{
+        \"url\": url,
+        \"reconnect\": True,
+        \"reconnect_delay_ms\": 30,
+        \"max_reconnect_attempts\": max_attempts,
+    };
+    if (ssl) {
+        opts.ssl = ssl;
+    }
+    if (exists vhost) {
+        opts.virtual_host = vhost;
+    }
+    AmqpConnection c(opts);
+    c.connect();
+    return c;
+}
+", "amqp-reconnect-sandbox");
+            return p;
+        };
+
+        # 1. Policy tightened to deny target IP before reconnect: Proton MUST NOT reconnect (hits stays 1)
+        {
+            hash<auto> srv = startMockAmqp(NOTHING, NOTHING, False);
+            on_exit srv.stop();
+
+            SandboxManager sm = makeAllowAOnly();
+            Program p = makeReconnectProg(sm);
+            AmqpConnection conn = p.callFunction("connectWithReconnect",
+                sprintf("amqp://127.0.0.1:%d", srv.port), 5);
+            assertTrue(conn.isConnected(), "initial connect succeeded");
+            assertEq(1, srv.getHits(), "initial connect hit listener once");
+
+            # Deny 127.0.0.1/32 live, then drop the socket
+            sm.addNetworkDeniedIPRange("127.0.0.1/32");
+            srv.drop();
+            usleep(300ms);
+
+            assertFalse(conn.isConnected(), "connection remains disconnected after policy denial on reconnect");
+            assertEq(1, srv.getHits(), "NO reconnect packet reached server after policy denial");
+            list<auto> evs = conn.getConnectionEvents();
+            list<auto> deny_evs = select evs, ($1.event == "amqp-error" && $1.error =~ /NETWORK-ACCESS-DENIED/);
+            assertEq(1, deny_evs.size(), "exact single NETWORK-ACCESS-DENIED event recorded on denied reconnect");
+            try { conn.close(); } catch () {}
+        }
+
+        # 2. Allowed reconnect succeeds and preserves max_reconnect_attempts
+        {
+            hash<auto> srv = startMockAmqp(NOTHING, NOTHING, False);
+            on_exit srv.stop();
+
+            SandboxManager sm = makeAllowAOnly();
+            Program p = makeReconnectProg(sm);
+            AmqpConnection conn = p.callFunction("connectWithReconnect",
+                sprintf("amqp://127.0.0.1:%d", srv.port), 3);
+            assertTrue(conn.isConnected());
+            assertEq(1, srv.getHits());
+
+            srv.drop();
+            # Wait for reconnect
+            date deadline = now_us() + 15s;
+            while ((srv.getHits() < 2 || !conn.isConnected()) && now_us() < deadline) {
+                usleep(20ms);
+            }
+            usleep(50ms);
+            assertEq(2, srv.getHits(), "allowed reconnect succeeded");
+            assertTrue(conn.isConnected(), "reconnected under unchanged allow policy");
+            list<auto> evs = conn.getConnectionEvents();
+            assertTrue((select evs, $1.event == "amqp-reconnected").size() >= 1,
+                "amqp-reconnected event emitted");
+            srv.drop();
+            try { conn.close(); } catch () {}
+        }
+
+        # 3. max_reconnect_attempts is preserved when update_options() updates reconnect URL
+        {
+            hash<auto> srv = startMockAmqp(NOTHING, NOTHING, True);
+            on_exit srv.stop();
+
+            SandboxManager sm = makeAllowAOnly();
+            Program p = makeReconnectProg(sm);
+            AmqpConnection conn = p.callFunction("connectWithReconnect",
+                sprintf("amqp://127.0.0.1:%d", srv.port), 2);
+            assertEq(1, srv.getHits());
+            srv.drop();
+            date retry_deadline = now_us() + 15s;
+            while (srv.getHits() < 3 && now_us() < retry_deadline) {
+                usleep(20ms);
+            }
+            usleep(450ms);
+            assertEq(3, srv.getHits(), "max_reconnect_attempts=2 produces exactly 1 initial + 2 retries");
+            assertFalse(conn.isConnected());
+            try { conn.close(); } catch () {}
+        }
+
+        # 4. Sandboxed TLS with verify=True and virtual_host verifies peer cert across initial connect & reconnect
+        string tmpdir = tmp_location() + DirSep + sprintf("amqp-reconn-tls-%d", getpid());
+        mkdir(tmpdir, 0700);
+        on_exit {
+            foreach string f in ("k.pem", "c.pem") {
+                try { unlink(tmpdir + DirSep + f); } catch () {}
+            }
+            try { rmdir(tmpdir); } catch () {}
+        }
+        int rc;
+        backquote(sprintf("openssl req -x509 -newkey rsa:2048 -nodes -keyout %s/k.pem -out %s/c.pem "
+            "-days 1 -subj /CN=broker.test -addext 'subjectAltName=DNS:broker.test,IP:127.0.0.1' 2>/dev/null",
+            tmpdir, tmpdir), \rc);
+        if (rc == 0) {
+            SSLCertificate cert(ReadOnlyFile::readTextFile(tmpdir + DirSep + "c.pem"));
+            SSLPrivateKey key(ReadOnlyFile::readTextFile(tmpdir + DirSep + "k.pem"));
+            hash<auto> srv = startMockAmqp(cert, key, False);
+            on_exit srv.stop();
+
+            SandboxManager sm = makeAllowAOnly();
+            sm.addFilesystemAllowedPath(tmpdir, QSEC_READ);
+            Program p = makeReconnectProg(sm);
+            AmqpConnection conn = p.callFunction("connectWithReconnect",
+                sprintf("amqps://127.0.0.1:%d", srv.port), 3,
+                <AmqpSslOptions>{"ca_cert": tmpdir + DirSep + "c.pem", "verify": True},
+                "broker.test");
+            assertTrue(conn.isConnected(), "sandboxed TLS verify=True connected");
+            assertEq(1, srv.getHits());
+
+            # Reconnect while still allowed: TLS verify=True + virtual_host preserved
+            srv.drop();
+            date deadline = now_us() + 15s;
+            while ((srv.getHits() < 2 || !conn.isConnected() || srv.getOpens().size() < 2) && now_us() < deadline) {
+                usleep(20ms);
+            }
+            usleep(50ms);
+            assertEq(2, srv.getHits(), "sandboxed TLS reconnect succeeded with verify=True");
+            assertTrue(conn.isConnected());
+
+            # Verify AMQP open.hostname carried "broker.test" on both initial connect and reconnect
+            list<binary> opens = srv.getOpens();
+            assertEq(2, opens.size());
+            assertTrue(opens[0].find(binary("broker.test")) >= 0, "initial AMQP open carried virtual_host");
+            assertTrue(opens[1].find(binary("broker.test")) >= 0, "reconnected AMQP open carried virtual_host");
+
+            # Now deny 127.0.0.1/32 and drop: TLS reconnect MUST be blocked
+            sm.addNetworkDeniedIPRange("127.0.0.1/32");
+            srv.drop();
+            usleep(300ms);
+            assertEq(2, srv.getHits(), "sandboxed TLS reconnect blocked after policy denial");
+            assertFalse(conn.isConnected());
+            try { conn.close(); } catch () {}
+        }
+    }
+
+    testMultiAddressLookupAndRotation() {
+        if (PlatformOS != "Linux") {
+            testSkip("LD_PRELOAD getaddrinfo() shim test is Linux-only");
+        }
+        int cc_rc;
+        backquote("command -v cc 2>/dev/null", \cc_rc);
+        if (cc_rc != 0) {
+            testSkip("C compiler (cc) not available for LD_PRELOAD getaddrinfo() shim");
+        }
+
+        string tmpdir = tmp_location() + DirSep + sprintf("amqp-multiip-%d-%s", getpid(), get_random_bytes(4).toHex());
+        mkdir(tmpdir, 0700);
+        on_exit {
+            foreach string f in ("shim.c", "shim.so", "child.q", "changed_count.txt", "shift_state.txt") {
+                try { unlink(tmpdir + DirSep + f); } catch () {}
+            }
+            try { rmdir(tmpdir); } catch () {}
+        }
+
+        # Compile an LD_PRELOAD getaddrinfo() shim for four synthetic test hostnames:
+        #   changed.test -> lookup 1: [127.0.0.1, 127.0.0.2], lookup 2+: [127.0.0.3] (tracks lookup count in file)
+        #   two.test    -> [127.0.0.2, 127.0.0.3]
+        #   shift.test  -> [127.0.0.2] while shift_state.txt != "2", else [127.0.0.3]
+        #   scoped.test -> [fe80::1%1] (link-local with scope_id=1 so getnameinfo includes '%')
+        string shim_c = '
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <netdb.h>
+#include <string.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <stdatomic.h>
+
+static atomic_int changed_lookups = 0;
+
+static void record_changed_lookup(int k) {
+    const char* p = getenv("AMQP_CHANGED_COUNT_FILE");
+    if (!p || !*p) return;
+    FILE* f = fopen(p, "w");
+    if (f) { fprintf(f, "%d\n", k); fclose(f); }
+}
+
+int getaddrinfo(const char* h, const char* s, const struct addrinfo* hi, struct addrinfo** r) {
+    static int (*orig)(const char*, const char*, const struct addrinfo*, struct addrinfo**);
+    if (!orig) orig = dlsym(RTLD_NEXT, "getaddrinfo");
+    if (!h) return orig(h, s, hi, r);
+
+    if (strcmp(h, "changed.test") == 0) {
+        int k = ++changed_lookups;
+        record_changed_lookup(k);
+        if (k > 1) return orig("127.0.0.3", s, hi, r);
+        struct addrinfo *a = NULL, *b = NULL, *e = NULL;
+        int rc = orig("127.0.0.1", s, hi, &a);
+        if (rc) return rc;
+        rc = orig("127.0.0.2", s, hi, &b);
+        if (rc) { freeaddrinfo(a); return rc; }
+        for (e = a; e->ai_next; e = e->ai_next) {}
+        e->ai_next = b;
+        *r = a;
+        return 0;
+    }
+
+    if (strcmp(h, "two.test") == 0) {
+        struct addrinfo *a = NULL, *b = NULL, *e = NULL;
+        int rc = orig("127.0.0.2", s, hi, &a);
+        if (rc) return rc;
+        rc = orig("127.0.0.3", s, hi, &b);
+        if (rc) { freeaddrinfo(a); return rc; }
+        for (e = a; e->ai_next; e = e->ai_next) {}
+        e->ai_next = b;
+        *r = a;
+        return 0;
+    }
+
+    if (strcmp(h, "shift.test") == 0) {
+        int shifted = 0;
+        const char* sf = getenv("AMQP_SHIFT_STATE_FILE");
+        if (sf && *sf) {
+            FILE* f = fopen(sf, "r");
+            if (f) {
+                int ch = fgetc(f);
+                if (ch == 50) shifted = 1;
+                fclose(f);
+            }
+        }
+        return orig(shifted ? "127.0.0.3" : "127.0.0.2", s, hi, r);
+    }
+
+    if (strcmp(h, "scoped.test") == 0) {
+        int rc = orig("fe80::1", s, hi, r);
+        if (rc == 0 && *r && (*r)->ai_family == AF_INET6 && (*r)->ai_addrlen >= sizeof(struct sockaddr_in6)) {
+            ((struct sockaddr_in6*)(*r)->ai_addr)->sin6_scope_id = 1;
+        }
+        return rc;
+    }
+
+    return orig(h, s, hi, r);
+}
+';
+        {
+            File f();
+            f.open2(tmpdir + "/shim.c", O_CREAT | O_WRONLY | O_TRUNC, 0600);
+            f.write(shim_c);
+        }
+        int build_rc;
+        string build_out = backquote(sprintf("cc -shared -fPIC -o %s/shim.so %s/shim.c -ldl 2>&1",
+            tmpdir, tmpdir), \build_rc);
+        assertEq(0, build_rc, "compiled LD_PRELOAD getaddrinfo() shim: " + build_out);
+
+        string child_q = '
+%modern
+%requires amqp
+const SaslHdrMechs = binary("AMQP") + <03010000> + <0000001902010000005340c00c01a309> + binary("ANONYMOUS");
+const SaslOk = <0000001002010000005344c003015000>;
+const AmqpOpen = binary("AMQP") + <00010000> + <0000001402000000005310c00701a104> + binary("mock");
+const AmqpClose = <0000000c0200000000531845>;
+
+hash<auto> sub startSrv(string ip, int port_in = 0) {
+    Socket s(); s.bindINET(ip, string(port_in), True, AF_INET); s.listen(16);
+    int port = s.getSocketInfo().port;
+    Mutex ml(); int hits = 0; bool stop = False; Queue drop_q(); Counter done(); done.inc();
+    background sub () {
+        on_exit done.dec();
+        while (True) {
+            { AutoLock al(ml); if (stop) return; }
+            *Socket c; try { c = s.accept(25ms); } catch () { return; }
+            if (!c) continue;
+            { AutoLock al(ml); ++hits; }
+            background sub (Socket cs) {
+                try {
+                    cs.recvBinary(8, 5s); cs.send(SaslHdrMechs); cs.recvBinary(0, 5s);
+                    cs.send(SaslOk); cs.recvBinary(8, 5s); cs.send(AmqpOpen); cs.recvBinary(0, 5s);
+                    date end_t = now_us() + 15s;
+                    while (now_us() < end_t) {
+                        if (drop_q.size() > 0) { drop_q.get(1ms); break; }
+                        if (cs.isDataAvailable(20ms)) {
+                            *binary f = cs.recvBinary(0, 100ms);
+                            if (!f) break;
+                            if (f.find(<5318>) >= 0) { cs.send(AmqpClose); break; }
+                        }
+                    }
+                } catch () {}
+                try { cs.close(); } catch () {}
+            }(c);
+        }
+    }();
+    return {
+        "port": port,
+        "hits": int sub () { AutoLock al(ml); return hits; },
+        "drop": sub () { drop_q.push(1); },
+        "stop": sub () { { AutoLock al(ml); stop = True; } drop_q.push(1); try { s.close(); } catch () {} done.waitForZero(5s); },
+    };
+}
+
+Program sub makeP(SandboxManager sm) {
+    Program p(PO_NEW_STYLE | PO_ALLOW_INJECTION);
+    p.loadModule("amqp");
+    p.setSandboxManager(sm);
+    p.parse("
+        AmqpConnection sub makeConn(string url, bool reconn, int max_att, int delay_ms) {
+            AmqpConnection c(<AmqpConnectionOptions>{
+                \"url\": url, \"reconnect\": reconn,
+                \"max_reconnect_attempts\": max_att, \"reconnect_delay_ms\": delay_ms,
+            });
+            c.connect();
+            return c;
+        }
+    ", "t");
+    return p;
+}
+
+string mode = ARGV[0];
+if (mode == "changed_false" || mode == "changed_true") {
+    bool reconn = (mode == "changed_true");
+    hash<auto> srv3 = startSrv("127.0.0.3");
+    on_exit srv3.stop();
+    SandboxManager sm();
+    sm.setNetworkDefaultPolicy(False);
+    sm.addNetworkAllowedIPRange("127.0.0.1/32");
+    sm.addNetworkAllowedIPRange("127.0.0.2/32");
+    Program p = makeP(sm);
+    string err = "NONE";
+    string desc = "";
+    try {
+        AmqpConnection c = p.callFunction("makeConn", sprintf("amqp://changed.test:%d", srv3.port), reconn, 3, 50);
+        c.close();
+    } catch (hash<ExceptionInfo> ex) {
+        err = ex.err;
+        desc = ex.desc;
+    }
+    usleep(100ms);
+    printf("RESULT err=%s hits3=%d desc=%s\n", err, srv3.hits(), desc);
+} else if (mode == "scoped_only") {
+    SandboxManager sm();
+    sm.setNetworkDefaultPolicy(True);
+    Program p = makeP(sm);
+    string err = "NONE";
+    try {
+        AmqpConnection c = p.callFunction("makeConn", "amqp://scoped.test:5672", False, 0, 50);
+        c.close();
+    } catch (hash<ExceptionInfo> ex) {
+        err = ex.err;
+    }
+    printf("RESULT err=%s\n", err);
+} else if (mode == "two_fallback_false") {
+    hash<auto> srv3 = startSrv("127.0.0.3");
+    on_exit srv3.stop();
+    SandboxManager sm();
+    sm.setNetworkDefaultPolicy(False);
+    sm.addNetworkAllowedIPRange("127.0.0.2/32");
+    sm.addNetworkAllowedIPRange("127.0.0.3/32");
+    Program p = makeP(sm);
+    AmqpConnection c = p.callFunction("makeConn", sprintf("amqp://two.test:%d", srv3.port), False, 0, 200);
+    bool connected1 = c.isConnected();
+    int hits_before = srv3.hits();
+    srv3.drop();
+    usleep(300ms);
+    bool connected_after = c.isConnected();
+    int hits_after = srv3.hits();
+    c.close();
+    printf("RESULT connected1=%y connected_after=%y hits_before=%d hits_after=%d\n",
+        connected1, connected_after, hits_before, hits_after);
+} else if (mode == "two_fallback_true") {
+    hash<auto> srv3 = startSrv("127.0.0.3");
+    on_exit srv3.stop();
+    SandboxManager sm();
+    sm.setNetworkDefaultPolicy(False);
+    sm.addNetworkAllowedIPRange("127.0.0.2/32");
+    sm.addNetworkAllowedIPRange("127.0.0.3/32");
+    Program p = makeP(sm);
+    AmqpConnection c = p.callFunction("makeConn", sprintf("amqp://two.test:%d", srv3.port), True, 3, 100);
+    bool connected1 = c.isConnected();
+    int hits1 = srv3.hits();
+    srv3.drop();
+    date dl = now_us() + 5s;
+    while ((srv3.hits() <= hits1 || !c.isConnected()) && now_us() < dl) { usleep(20ms); }
+    bool reconnected = c.isConnected();
+    int hits2 = srv3.hits();
+    c.close();
+    printf("RESULT connected1=%y reconnected=%y hits1=%d hits2=%d\n", connected1, reconnected, hits1, hits2);
+} else if (mode == "two_both_dead_bounded") {
+    hash<auto> srv3 = startSrv("127.0.0.3");
+    SandboxManager sm();
+    sm.setNetworkDefaultPolicy(False);
+    sm.addNetworkAllowedIPRange("127.0.0.2/32");
+    sm.addNetworkAllowedIPRange("127.0.0.3/32");
+    Program p = makeP(sm);
+    AmqpConnection c = p.callFunction("makeConn", sprintf("amqp://two.test:%d", srv3.port), True, 3, 120);
+    c.getConnectionEvents();
+    date t0 = now_us();
+    srv3.stop();
+    usleep(2200ms);
+    list<auto> evs1 = c.getConnectionEvents();
+    int errs1 = (select evs1, $1.event == "amqp-error").size();
+    usleep(600ms);
+    list<auto> evs2 = c.getConnectionEvents();
+    int errs2 = (select evs2, $1.event == "amqp-error").size();
+    c.close();
+    printf("RESULT errs1=%d errs2=%d elapsed=%d\n", errs1, errs2, (now_us() - t0).durationMilliseconds());
+} else if (mode == "shift_first_ip_denied") {
+    # Bind both 127.0.0.2 and 127.0.0.3 on the SAME port
+    hash<auto> srv2 = startSrv("127.0.0.2");
+    on_exit srv2.stop();
+    hash<auto> srv3 = startSrv("127.0.0.3", srv2.port);
+    on_exit srv3.stop();
+
+    SandboxManager sm();
+    sm.setNetworkDefaultPolicy(False);
+    sm.addNetworkAllowedIPRange("127.0.0.2/32");
+    sm.addNetworkAllowedIPRange("127.0.0.3/32");
+    Program p = makeP(sm);
+
+    AmqpConnection c = p.callFunction("makeConn", sprintf("amqp://shift.test:%d", srv2.port), True, 5, 80);
+    int h2_init = srv2.hits();
+    int h3_init = srv3.hits();
+
+    # Now deny first-connect IP (127.0.0.2) and shift DNS to 127.0.0.3
+    sm.addNetworkDeniedIPRange("127.0.0.2/32");
+    {
+        File sf();
+        sf.open2(ENV.AMQP_SHIFT_STATE_FILE, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+        sf.write("2");
+    }
+    srv2.drop();
+    date dl = now_us() + 5s;
+    while ((srv3.hits() < 1 || !c.isConnected()) && now_us() < dl) { usleep(20ms); }
+    usleep(100ms);
+    bool reconnected = c.isConnected();
+    int h2_after = srv2.hits();
+    int h3_after = srv3.hits();
+    c.close();
+    printf("RESULT h2_init=%d h3_init=%d h2_after=%d h3_after=%d reconnected=%y\n",
+        h2_init, h3_init, h2_after, h3_after, reconnected);
+} else if (mode == "two_all_dead_false") {
+    # Multi-address reconnect=False where every checked address refuses connection must
+    # preserve the real transport error instead of "Too many reconnect attempts"
+    Socket s();
+    s.bindINET("127.0.0.1", "0", True);
+    int dead_port = s.getSocketInfo().port;
+    s.close();
+    SandboxManager sm();
+    sm.setNetworkDefaultPolicy(False);
+    sm.addNetworkAllowedIPRange("127.0.0.2/32");
+    sm.addNetworkAllowedIPRange("127.0.0.3/32");
+    Program p = makeP(sm);
+    try {
+        p.callFunction("makeConn", sprintf("amqp://two.test:%d", dead_port), False, 0, 0);
+        printf("RESULT unexpected_connect\n");
+    } catch (hash<ExceptionInfo> ex) {
+        printf("RESULT err=%s desc=%s\n", ex.err, ex.desc);
+    }
+}
+';
+        {
+            File f();
+            f.open2(tmpdir + "/child.q", O_CREAT | O_WRONLY | O_TRUNC, 0600);
+            f.write(child_q);
+        }
+
+        string qore_bin = QORE_ARGV[0];
+        code runChild = string sub (string mode) {
+            int rc;
+            string cmd = sprintf("LD_PRELOAD=%s/shim.so AMQP_CHANGED_COUNT_FILE=%s/changed_count.txt "
+                "AMQP_SHIFT_STATE_FILE=%s/shift_state.txt %s %s/child.q %s 2>&1",
+                tmpdir, tmpdir, tmpdir, qore_bin, tmpdir, mode);
+            string out = backquote(cmd, \rc);
+            assertEq(0, rc, sprintf("child mode %s exited 0 (out=%s)", mode, out));
+            return out;
+        };
+
+        # 1. reconnect=False address change -> 1 lookup only, 0 hits on denied 127.0.0.3
+        {
+            try { unlink(tmpdir + "/changed_count.txt"); } catch () {}
+            string out = runChild("changed_false");
+            assertTrue(out.find("err=AMQP-CONNECTION-ERROR") >= 0, "changed_false failed connect: " + out);
+            assertTrue(out.find("hits3=0") >= 0, "changed_false did not connect to denied 127.0.0.3: " + out);
+            int lookups = trim(ReadOnlyFile::readTextFile(tmpdir + "/changed_count.txt")).toInt();
+            assertEq(1, lookups, "changed_false performed exactly 1 lookup");
+        }
+
+        # 2. reconnect=True address change -> NETWORK-ACCESS-DENIED, 0 hits on denied 127.0.0.3
+        {
+            try { unlink(tmpdir + "/changed_count.txt"); } catch () {}
+            string out = runChild("changed_true");
+            assertTrue(out.find("NETWORK-ACCESS-DENIED") >= 0, "changed_true reported NETWORK-ACCESS-DENIED: " + out);
+            assertTrue(out.find("hits3=0") >= 0, "changed_true did not connect to denied 127.0.0.3: " + out);
+        }
+
+        # 3. B1b: all resolved addresses have '%' scope ID -> fail closed with NETWORK-ACCESS-DENIED
+        {
+            string out = runChild("scoped_only");
+            assertTrue(out.find("err=NETWORK-ACCESS-DENIED") >= 0, "scoped_only failed closed: " + out);
+        }
+
+        # 4. N2: reconnect=False multi-IP fallback to 2nd IP + no reconnect on disconnect
+        {
+            string out = runChild("two_fallback_false");
+            assertTrue(out.find("connected1=True") >= 0, "two_fallback_false connected on 2nd IP: " + out);
+            assertTrue(out.find("connected_after=False") >= 0, "two_fallback_false stayed disconnected after drop: " + out);
+            assertTrue(out.find("hits_before=1 hits_after=1") >= 0, "two_fallback_false did NOT reconnect: " + out);
+        }
+
+        # 5. B2: reconnect=True multi-IP first-connect fallback + auto-reconnect on 2nd IP
+        {
+            string out = runChild("two_fallback_true");
+            assertTrue(out.find("connected1=True") >= 0, "two_fallback_true connected on 2nd IP: " + out);
+            assertTrue(out.find("reconnected=True") >= 0, "two_fallback_true reconnected on 2nd IP: " + out);
+            assertTrue(out.find("hits1=1 hits2=2") >= 0, "two_fallback_true hit 2nd IP on connect and reconnect: " + out);
+        }
+
+        # 6. B2: reconnect=True both IPs dead after connect -> bounded attempts (max_attempts=3) with delay
+        {
+            string out = runChild("two_both_dead_bounded");
+            assertTrue(out.find("errs1=4") >= 0, "two_both_dead_bounded had 1 disconnect + 3 bounded retries: " + out);
+            assertTrue(out.find("errs2=0") >= 0, "two_both_dead_bounded stopped retrying after max_attempts: " + out);
+        }
+
+        # 7. B2: first-connect IP (127.0.0.2) denied later while DNS shifts to allowed 127.0.0.3
+        {
+            {
+                File sf();
+                sf.open2(tmpdir + "/shift_state.txt", O_CREAT | O_WRONLY | O_TRUNC, 0600);
+                sf.write("1");
+            }
+            string out = runChild("shift_first_ip_denied");
+            assertTrue(out.find("h2_init=1 h3_init=0") >= 0, "shift initially connected to 127.0.0.2: " + out);
+            assertTrue(out.find("h2_after=1 h3_after=1") >= 0,
+                "shift reconnected to 127.0.0.3 and NEVER dialed denied 127.0.0.2 again: " + out);
+            assertTrue(out.find("reconnected=True") >= 0, "shift reconnected cleanly: " + out);
+        }
+
+        # 8. reconnect=False with two dead checked addresses preserves real transport error text
+        {
+            string out = runChild("two_all_dead_false");
+            assertTrue(out.find("err=AMQP-CONNECTION-ERROR") >= 0, "two_all_dead_false raised AMQP-CONNECTION-ERROR: " + out);
+            assertTrue(out.find("Connection refused") >= 0,
+                "two_all_dead_false reported real Connection refused error: " + out);
+            assertEq(-1, out.find("Too many reconnect attempts"),
+                "two_all_dead_false did not mask error with Too many reconnect attempts: " + out);
+        }
+    }
+}

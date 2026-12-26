@@ -42,6 +42,18 @@
 
 #include <string>
 
+//! Parsed and canonicalized AMQP URL components (single-reading form)
+struct QoreAmqpParsedUrl {
+    bool tls = false;
+    bool ipv6 = false;
+    std::string host;
+    int port = 5672;
+    std::string user;
+    std::string password;
+    //! Canonical URL passed to Proton: scheme://host:port (or scheme://[ipv6]:port), no userinfo/path/query/fragment
+    std::string connect_url;
+};
+
 //! Static utility class for AMQP type conversions
 class QoreAmqpHelper {
 public:
@@ -101,18 +113,18 @@ public:
     //! Format a proton error message for Qore exceptions
     DLLLOCAL static std::string formatError(const std::string& prefix, const std::string& msg);
 
-    //! Parse an AMQP URL to extract hostname, port, and optional credentials
-    /** @param url the AMQP URL (amqp://... or amqps://...)
-        @param host output: the hostname
-        @param port output: the port number (defaults to 5672 for amqp, 5671 for amqps)
-        @param user output: the username (empty if not present)
-        @param password output: the password (empty if not present)
-    */
-    DLLLOCAL static void parseUrl(const std::string& url, std::string& host, int& port,
-        std::string& user, std::string& password);
+    //! Strictly parse and validate an AMQP URL in a single pass
+    /** Enforces RFC 3986 authority boundaries and builds a canonical \c connect_url containing only
+        the validated scheme, host, and numeric port (no userinfo, path, query, or fragment) so that
+        the host and port checked against the network sandbox are identical to what Proton connects to.
 
-    //! Parse an AMQP URL to extract hostname and port (convenience overload)
-    DLLLOCAL static void parseUrlHostPort(const std::string& url, std::string& host, int& port);
+        @param url the AMQP URL (\c amqp://... or \c amqps://...)
+        @param out output: parsed and canonicalized URL components
+        @param err output: error description on failure
+        @return true on success, false if the URL is invalid
+    */
+    DLLLOCAL static bool parseUrlStrict(const std::string& url, QoreAmqpParsedUrl& out,
+        std::string& err);
 
 private:
     QoreAmqpHelper() = delete;

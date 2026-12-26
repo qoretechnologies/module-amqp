@@ -191,6 +191,9 @@ public:
 
     //! Debug builds: releases the Proton event thread held by debugHoldEventThread()
     DLLLOCAL void debugReleaseEventThread();
+
+    //! Debug builds: invokes close() from a callback running on the Proton event loop's own thread
+    DLLLOCAL void debugCloseOnEventThread(ExceptionSink* xsink);
 #endif
 
 private:
@@ -245,6 +248,9 @@ private:
         void on_transport_error(proton::transport& t) override {
             guard("on_transport_error", [&]() { on_transport_errorImpl(t); });
         }
+        void on_transport_close(proton::transport& t) override {
+            guard("on_transport_close", [&]() { on_transport_closeImpl(t); });
+        }
         void on_error(const proton::error_condition& ec) override {
             guard("on_error", [&]() { on_errorImpl(ec); });
         }
@@ -266,6 +272,7 @@ private:
         void on_tracker_rejectImpl(proton::tracker& t);
         void on_tracker_settleImpl(proton::tracker& t);
         void on_transport_errorImpl(proton::transport& t);
+        void on_transport_closeImpl(proton::transport& t);
         void on_errorImpl(const proton::error_condition& ec);
 
         //! Runs a handler's implementation, recording an exception that it throws as a connection error
@@ -292,6 +299,19 @@ private:
         @return true if access is allowed, false if denied (exception raised)
     */
     DLLLOCAL bool checkNetworkAccess(ExceptionSink* xsink) const;
+
+    //! Check network security access against a specific sandbox manager and collect checked IP connect URLs
+    /** @param sm the governing sandbox policy manager (non-null)
+        @param resolved_urls optional output vector receiving canonical scheme://ip:port URLs for the checked addresses
+        @param xsink exception sink
+        @return true if access is allowed and at least one dialable IP URL was produced (when resolved_urls is
+        non-null), false if denied or resolution failed (exception raised)
+    */
+    DLLLOCAL bool checkNetworkAccessWithManager(QoreSandboxManager* sm,
+        std::vector<std::string>* resolved_urls, ExceptionSink* xsink) const;
+
+    //! Releases any retained connect-time sandbox manager reference; called only when container_thread_ is not running
+    DLLLOCAL void releaseConnectSandbox(ExceptionSink* xsink);
 
     //! Waits on a condition with cooperative cancellation
     /** With %Qore 3.0 and later, the wait ends as soon as the thread is cancelled or its Program is interrupted;
@@ -507,6 +527,12 @@ private:
     //! Releases the Proton objects of the connection; called when the event thread has ended
     DLLLOCAL void clearLinks();
 
+    //! Wakes all condition variable waiters (connect, receive, send, attach, transaction)
+    DLLLOCAL void wakeAllWaiters(const char* connect_err = nullptr);
+
+    //! Stops and joins the Proton container thread in every lifecycle state; caller holds lifecycle_mutex_
+    DLLLOCAL void stopAndJoinLocked(std::unique_lock<std::mutex>& lk, bool graceful_close, ExceptionSink* xsink);
+
     //! Writes message annotations (a map with symbol keys) to AMQP data
     /** @return 0 for OK, -1 if an exception was raised
     */
@@ -526,7 +552,7 @@ private:
         const std::string& type, const std::string& name, ExceptionSink* xsink);
 
     // Connection options
-    std::string url_;
+    QoreAmqpParsedUrl parsed_url_;
     std::string container_id_;
     std::string virtual_host_;
     int heartbeat_ = 0;
@@ -549,13 +575,35 @@ private:
 
     // Proton objects
     Handler handler_;
+    std::mutex lifecycle_mutex_;
+    QoreCondition lifecycle_cv_;
+    bool connecting_ = false;
+    bool stopping_ = false;
+    std::thread::id event_thread_id_{};
     std::unique_ptr<proton::container> container_;
     std::thread container_thread_;
 
-    // Connection state (work_queue_ protected by wq_mutex_)
+    // Governing sandbox policy retained across connect() and automatic reconnects;
+    // written only on the calling thread when container_thread_ is not running and
+    // released only after container_thread_ is joined
+    QoreSandboxManager* connect_sandbox_ = nullptr;
+    std::vector<std::string> initial_connect_urls_;
+    std::atomic<bool> container_thread_registered_{false};
+    // Event-thread-only state for sandboxed multi-address fallback and reconnect rotation
+    bool reconnect_denied_ = false;
+    bool sandbox_closed_ = false;
+    bool disconnected_event_pushed_ = false;
+    bool sandbox_initial_done_ = false;
+    size_t sandbox_initial_attempts_ = 0;
+    size_t sandbox_reconnect_idx_ = 0;
+    std::string last_transport_error_;
+
+    // Connection state (work_queue_, conn_wq_, and transport_live_ protected by wq_mutex_)
     proton::connection connection_;
     mutable std::mutex wq_mutex_;
     proton::work_queue* work_queue_ = nullptr;
+    proton::work_queue* conn_wq_ = nullptr;
+    bool transport_live_ = false;
     std::atomic<bool> connected_{false};
     std::atomic<bool> closing_{false};
 
@@ -646,7 +694,7 @@ private:
     std::atomic<int64> bytes_sent_{0};
     std::atomic<int64> bytes_received_{0};
     std::atomic<int64> errors_{0};
-    int64 connected_since_epoch_us_ = 0;  // microseconds since epoch, 0 if not connected
+    std::atomic<int64> connected_since_epoch_us_{0};  // microseconds since epoch, 0 if not connected
 
     // Transaction state
     std::mutex txn_mutex_;
