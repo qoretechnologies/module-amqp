@@ -1,0 +1,383 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+
+%modern
+
+%prepend-module-path "${SCRIPT_DIR}/../qlib"
+%requires QUnit
+%requires ConnectionProvider
+%requires DataProvider
+%requires amqp
+%requires AmqpUtil
+%requires AmqpDataProvider
+
+%exec-class AmqpConnectionMessageSizeTest
+
+public class AmqpConnectionMessageSizeTest inherits QUnit::Test {
+    private {
+        const SaslHdrMechs = binary("AMQP") + <03010000>
+            + <0000001902010000005340c00c01a309> + binary("ANONYMOUS");
+        const SaslOk = <0000001002010000005344c003015000>;
+        const AmqpOpen = binary("AMQP") + <00010000>
+            + <0000001402000000005310c00701a104> + binary("mock");
+        const AmqpClose = <0000000c0200000000531845>;
+        const Limit = 128;
+    }
+
+    constructor() : QUnit::Test("AmqpConnectionMessageSizeTest", "1.0", \ARGV) {
+        addTestCase("connection scheme and option validation", \optionValidationTest());
+        addTestCase("AmqpDataProviderConnection max_message_size boundary and post-refusal state",
+            \connectionBoundaryTest());
+        addTestCase("AmqpDataProviderConnection max_message_size=0 allows large messages",
+            \unlimitedZeroTest());
+        set_return_value(main());
+    }
+
+    private static binary u8(int v) {
+        return binary(chr(v & 0xff));
+    }
+
+    private static binary u32be(int v) {
+        return u8((v >> 24) & 0xff) + u8((v >> 16) & 0xff) + u8((v >> 8) & 0xff) + u8(v & 0xff);
+    }
+
+    private static binary encodeUint(int v) {
+        if (v == 0) {
+            return <43>;
+        }
+        if (v <= 255) {
+            return <52> + u8(v);
+        }
+        return <70> + u32be(v);
+    }
+
+    private static binary makeAmqpFrame(binary body) {
+        int flen = 8 + body.size();
+        return u32be(flen) + <02000000> + body;
+    }
+
+    private static binary encodeStringSection(string s) {
+        binary b = binary(s);
+        if (b.size() <= 255) {
+            return <005377a1> + u8(b.size()) + b;
+        }
+        return <005377b1> + u32be(b.size()) + b;
+    }
+
+    #! Local loopback AMQP 1.0 mock peer that delivers a list of string messages on FLOW and records ATTACH & DISPOSITION
+    private hash<auto> startMockAmqpPeer(list<string> messages_to_send) {
+        Socket srv();
+        srv.bindINET("127.0.0.1", "0", True, AF_INET);
+        srv.listen(16);
+        int port = srv.getSocketInfo().port;
+
+        Mutex ml();
+        bool stop = False;
+        list<binary> attach_bodies = ();
+        list<binary> disposition_bodies = ();
+        Counter done(1);
+
+        # BEGIN (0x11): [remote-channel=0(60 00 00), next-outgoing-id=0(43), incoming-window=100(52 64), outgoing-window=100(52 64)]
+        binary begin_frame = makeAmqpFrame(<005311c009046000004352645264>);
+
+        background sub () {
+            on_exit done.dec();
+            while (True) {
+                {
+                    AutoLock al(ml);
+                    if (stop) {
+                        return;
+                    }
+                }
+                *Socket c;
+                try {
+                    c = srv.accept(25ms);
+                } catch () {
+                    return;
+                }
+                if (!c) {
+                    continue;
+                }
+                try {
+                    c.recvBinary(8, 10s);
+                    c.send(SaslHdrMechs);
+                    c.recvBinary(0, 10s);
+                    c.send(SaslOk);
+                    c.recvBinary(8, 10s);
+                    c.send(AmqpOpen);
+
+                    bool sent_begin = False;
+                    bool sent_messages = False;
+                    binary buf = binary();
+                    date deadline = now_us() + 20s;
+
+                    while (now_us() < deadline) {
+                        {
+                            AutoLock al(ml);
+                            if (stop) {
+                                break;
+                            }
+                        }
+                        if (!c.isDataAvailable(15ms)) {
+                            continue;
+                        }
+                        *binary chunk = c.recvBinary(0, 100ms);
+                        if (!chunk || chunk.size() == 0) {
+                            break;
+                        }
+                        buf += chunk;
+
+                        bool closed = False;
+                        while (buf.size() >= 8) {
+                            int flen = (buf[0] << 24) | (buf[1] << 16) | (buf[2] << 8) | buf[3];
+                            if (flen < 8 || buf.size() < flen) {
+                                break;
+                            }
+                            binary frame = buf.substr(0, flen);
+                            buf = buf.substr(flen);
+                            int doff = frame[4] * 4;
+                            if (doff >= flen) {
+                                continue;
+                            }
+                            binary body = frame.substr(doff);
+                            if (body.size() < 3 || body[0] != 0x00 || body[1] != 0x53) {
+                                continue;
+                            }
+                            int desc = body[2];
+                            int pos = 3;
+                            if (pos < body.size()) {
+                                if (body[pos] == 0xc0) {
+                                    pos += 3;
+                                } else if (body[pos] == 0xd0) {
+                                    pos += 9;
+                                } else if (body[pos] == 0x45) {
+                                    pos += 1;
+                                }
+                            }
+
+                            code readStr = *string sub () {
+                                if (pos >= body.size()) {
+                                    return NOTHING;
+                                }
+                                int tc = body[pos++];
+                                if (tc == 0xa1 || tc == 0xa3) {
+                                    int nlen = body[pos++];
+                                    string rv = body.substr(pos, nlen).toString("UTF-8");
+                                    pos += nlen;
+                                    return rv;
+                                }
+                                if (tc == 0xb1 || tc == 0xb3) {
+                                    int nlen = (body[pos] << 24) | (body[pos + 1] << 16)
+                                        | (body[pos + 2] << 8) | body[pos + 3];
+                                    pos += 4;
+                                    string rv = body.substr(pos, nlen).toString("UTF-8");
+                                    pos += nlen;
+                                    return rv;
+                                }
+                                return NOTHING;
+                            };
+
+                            code readUint = *int sub () {
+                                if (pos >= body.size()) {
+                                    return NOTHING;
+                                }
+                                int tc = body[pos++];
+                                if (tc == 0x40) { return NOTHING; }
+                                if (tc == 0x43) { return 0; }
+                                if (tc == 0x52) { return body[pos++]; }
+                                if (tc == 0x70) {
+                                    int v = (body[pos] << 24) | (body[pos + 1] << 16)
+                                        | (body[pos + 2] << 8) | body[pos + 3];
+                                    pos += 4;
+                                    return v;
+                                }
+                                return NOTHING;
+                            };
+
+                            if (desc == 0x11 && !sent_begin) {
+                                c.send(begin_frame);
+                                sent_begin = True;
+                            } else if (desc == 0x12) {
+                                {
+                                    AutoLock al(ml);
+                                    push attach_bodies, body;
+                                }
+                                string lname = readStr() ?? "link";
+                                int handle = readUint() ?? 0;
+                                binary name_enc = <a1> + u8(lname.size()) + binary(lname);
+                                binary h_enc = encodeUint(handle);
+                                # Peer attaches as sender (role=false 0x42, initial-delivery-count=0 0x43)
+                                binary fields = name_enc + h_enc + <4240404040404043>;
+                                binary ab = <005312c0> + u8(fields.size() + 1) + <0a> + fields;
+                                c.send(makeAmqpFrame(ab));
+                            } else if (desc == 0x13 && !sent_messages) {
+                                # FLOW from client receiver: deliver all queued test messages
+                                readUint(); readUint(); readUint(); readUint();
+                                *int handle = readUint();
+                                if (exists handle) {
+                                    sent_messages = True;
+                                    for (int i = 0; i < messages_to_send.size(); ++i) {
+                                        string tstr = sprintf("d-%d", i);
+                                        binary dtag = <a0> + u8(tstr.size()) + binary(tstr);
+                                        binary tf = encodeUint(handle) + encodeUint(i) + dtag + <43>;
+                                        binary transfer = <005314c0> + u8(tf.size() + 1) + <04> + tf;
+                                        binary payload = encodeStringSection(messages_to_send[i]);
+                                        c.send(makeAmqpFrame(transfer + payload));
+                                    }
+                                }
+                            } else if (desc == 0x15) {
+                                AutoLock al(ml);
+                                push disposition_bodies, body;
+                            } else if (desc == 0x18) {
+                                c.send(AmqpClose);
+                                closed = True;
+                                break;
+                            }
+                        }
+                        if (closed) {
+                            break;
+                        }
+                    }
+                } catch () {}
+                try { c.close(); } catch () {}
+            }
+        }();
+
+        return {
+            "port": port,
+            "getAttachBodies": list<binary> sub () {
+                AutoLock al(ml);
+                return attach_bodies;
+            },
+            "getDispositionBodies": list<binary> sub () {
+                AutoLock al(ml);
+                return disposition_bodies;
+            },
+            "stop": sub () {
+                {
+                    AutoLock al(ml);
+                    stop = True;
+                }
+                try { srv.close(); } catch () {}
+                done.waitForZero(15s);
+            },
+        };
+    }
+
+    optionValidationTest() {
+        hash<ConnectionSchemeInfo> scheme = AmqpDataProviderConnection::ConnectionScheme;
+        assertTrue(scheme.options.hasKey("max_message_size"), "ConnectionScheme exposes max_message_size");
+        assertEq("int", scheme.options.max_message_size.type);
+        assertEq(0, scheme.options.max_message_size.default_value);
+
+        assertTrue(AmqpDataProvider::ConstructorOptions.hasKey("max_message_size"),
+            "AmqpDataProvider exposes max_message_size");
+        assertEq(0, AmqpDataProvider::ConstructorOptions.max_message_size.default_value);
+
+        # Zero (default) is accepted
+        AmqpDataProviderConnection c0("amqp-zero", "test", "amqp://127.0.0.1:5672", {}, {
+            "max_message_size": 0,
+        });
+        assertEq(0, c0.opts.max_message_size);
+
+        # Negative values are rejected across connection, data provider, and native client
+        assertThrows("CONNECTION-OPTION-ERROR", sub () {
+            new AmqpDataProviderConnection("amqp-neg", "test", "amqp://127.0.0.1:5672", {}, {
+                "max_message_size": -1,
+            });
+        });
+        assertThrows("CONNECTION-OPTION-ERROR", sub () {
+            new AmqpDataProviderConnection({
+                "name": "amqp-neg-cfg",
+                "desc": "test",
+                "url": "amqp://127.0.0.1:5672",
+                "opts": {"max_message_size": -5},
+            });
+        });
+        assertThrows("CONSTRUCTOR-ERROR", sub () {
+            new AmqpDataProvider({
+                "url": "amqp://127.0.0.1:5672",
+                "max_message_size": -1,
+            });
+        });
+        assertThrows("AMQP-CONNECTION-ERROR", sub () {
+            new AmqpConnection(<AmqpConnectionOptions>{
+                "url": "amqp://127.0.0.1:5672",
+                "max_message_size": -1,
+            });
+        });
+    }
+
+    connectionBoundaryTest() {
+        # Proton encodes the AMQP message with a 13-byte header+value overhead for strings <= 255 bytes.
+        # Limit = 128 => 115-byte string encodes to exactly 128 bytes; 116-byte string encodes to 129 bytes (1 byte over).
+        string at_limit = strmul("a", Limit - 13);
+        string over_limit = strmul("b", Limit - 12);
+        string recovered = "recovered";
+
+        hash<auto> peer = startMockAmqpPeer((at_limit, over_limit, recovered));
+        on_exit peer.stop();
+
+        AmqpDataProviderConnection conn("amqp-lim", "test", sprintf("amqp://127.0.0.1:%d", peer.port), {}, {
+            "max_message_size": Limit,
+        });
+        AmqpClient client = conn.get(True);
+        on_exit client.close();
+        assertTrue(client.isConnected(), "connected through AmqpDataProviderConnection");
+
+        # 1. Exact limit succeeds
+        *AmqpMessage m1 = client.receive("test-q", 5s);
+        assertTrue(exists m1, "message at exact max_message_size received");
+        assertEq(at_limit, m1.getBody(), "exact-limit payload intact");
+        client.accept(m1.getDeliveryTag());
+
+        # 2. One byte over limit is refused with AMQP-MESSAGE-TOO-LARGE
+        assertThrows("AMQP-MESSAGE-TOO-LARGE", sub () {
+            client.receive("test-q", 5s);
+        });
+
+        # 3. Post-refusal state: connection and receiver remain open and usable
+        assertTrue(client.isConnected(), "connection still connected after refusal");
+        *AmqpMessage m3 = client.receive("test-q", 5s);
+        assertTrue(exists m3, "next message received after refusal");
+        assertEq(recovered, m3.getBody(), "post-refusal payload intact");
+        client.accept(m3.getDeliveryTag());
+
+        client.close();
+
+        # Verify wire-level AMQP 1.0 ATTACH advertised max-message-size (smallulong 0x53 0x80 = 128)
+        list<binary> attaches = peer.getAttachBodies();
+        assertGe(1, attaches.size(), "peer captured receiver ATTACH frame");
+        assertTrue(attaches[0].find(<5380>) >= 0,
+            "receiver ATTACH frame advertised AMQP 1.0 max-message-size=128 on the wire");
+
+        # Verify client sent an AMQP 1.0 Rejected disposition (0x00 0x53 0x25) for the oversized delivery
+        list<binary> disps = peer.getDispositionBodies();
+        bool saw_rejected = False;
+        foreach binary d in (disps) {
+            if (d.find(<005325>) >= 0) {
+                saw_rejected = True;
+                break;
+            }
+        }
+        assertTrue(saw_rejected, "client settled oversized delivery with AMQP Rejected outcome");
+    }
+
+    unlimitedZeroTest() {
+        string big = strmul("u", 512);
+        hash<auto> peer = startMockAmqpPeer((big,));
+        on_exit peer.stop();
+
+        AmqpDataProviderConnection conn("amqp-unlim", "test", sprintf("amqp://127.0.0.1:%d", peer.port), {}, {
+            "max_message_size": 0,
+        });
+        AmqpClient client = conn.get(True);
+        on_exit client.close();
+
+        *AmqpMessage m = client.receive("test-q", 5s);
+        assertTrue(exists m, "large message received with max_message_size=0");
+        assertEq(big, m.getBody(), "large payload intact with max_message_size=0");
+        client.accept(m.getDeliveryTag());
+    }
+}

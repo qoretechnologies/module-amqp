@@ -97,6 +97,15 @@ public class AmqpDataProviderConnection inherits ConnectionProvider::AbstractCon
                     "default_value": 30000,
                     "example_value": 30000,
                 },
+                "max_message_size": <ConnectionOptionInfo>{
+                    "display_name": "Maximum message size",
+                    "short_desc": "Maximum incoming AMQP message size in bytes",
+                    "type": "int",
+                    "desc": "Maximum size in bytes of an incoming AMQP 1.0 message; `0` (default) means no limit.\n\n"
+                        "Advertised to the broker on receiver links via the AMQP 1.0 `max-message-size` attach "
+                        "property and also enforced on message receipt (raising `AMQP-MESSAGE-TOO-LARGE`).",
+                    "default_value": 0,
+                },
             },
         });
     }
@@ -107,17 +116,40 @@ public class AmqpDataProviderConnection inherits ConnectionProvider::AbstractCon
         @param url the connection URL (amqp:// or amqps://)
         @param attributes optional connection attributes
         @param options connection options
+
+        @throw CONNECTION-OPTION-ERROR invalid connection option
     */
     constructor(string name, string description, string url, hash<auto> attributes = {},
             hash<auto> options = {})
             : AbstractConnectionWithInfo(name, description, url, attributes, options) {
+        checkSizeOptions();
     }
 
     #! Creates the AmqpDataProviderConnection object from a config hash
     /** @param config connection configuration hash
         @param attr optional connection attributes
+
+        @throw CONNECTION-OPTION-ERROR invalid connection option
     */
     constructor(hash<auto> config, *hash<auto> attr) : AbstractConnectionWithInfo(config, attr) {
+        checkSizeOptions();
+    }
+
+    #! Validates non-negative size limit options
+    private checkSizeOptions() {
+        if (exists opts.max_message_size && opts.max_message_size < 0) {
+            throw "CONNECTION-OPTION-ERROR", sprintf("connection %y: max_message_size option must not be negative; "
+                "got %d", name, opts.max_message_size);
+        }
+    }
+
+    #! Builds AmqpConnectionOptions from the connection URL and options
+    private hash<AmqpConnectionOptions> getAmqpConnectionOptions() {
+        hash<AmqpConnectionOptions> conn_opts({"url": url});
+        if (self.opts.max_message_size) {
+            conn_opts.max_message_size = self.opts.max_message_size;
+        }
+        return conn_opts;
     }
 
     #! Returns an AmqpDataProvider for this connection
@@ -131,6 +163,9 @@ public class AmqpDataProviderConnection inherits ConnectionProvider::AbstractCon
         }
         if (self.opts.timeout_ms) {
             provider_opts.timeout_ms = self.opts.timeout_ms;
+        }
+        if (exists self.opts.max_message_size) {
+            provider_opts.max_message_size = self.opts.max_message_size;
         }
         return new AmqpDataProvider(provider_opts);
     }
@@ -147,7 +182,7 @@ public class AmqpDataProviderConnection inherits ConnectionProvider::AbstractCon
 
     #! Returns the underlying connection object
     private Amqp::AmqpClient getImpl(bool connect = True, *hash<auto> rtopts) {
-        Amqp::AmqpClient client(url);
+        Amqp::AmqpClient client(getAmqpConnectionOptions());
         if (connect) {
             client.connect();
         }
@@ -158,7 +193,7 @@ public class AmqpDataProviderConnection inherits ConnectionProvider::AbstractCon
     private hash<PingInfo> pingImpl() {
         date start = now_us();
         try {
-            Amqp::AmqpClient client(url);
+            Amqp::AmqpClient client(getAmqpConnectionOptions());
             client.connect();
             client.close();
             return <PingInfo>{

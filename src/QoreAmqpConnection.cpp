@@ -403,6 +403,7 @@ void QoreAmqpConnection::Handler::on_connection_openImpl(proton::connection& c) 
                         ro.auto_accept(false);
                         ro.name(info.subscription_name);
                         proton::receiver r = conn_.connection_.open_receiver(info.address, ro);
+                        conn_.applyReceiverMaxMessageSize(r);
                         conn_.receivers_[r.name()] = r;
                         std::lock_guard<std::mutex> lock(conn_.links_mutex_);
                         conn_.receiver_names_.insert(r.name());
@@ -441,6 +442,7 @@ void QoreAmqpConnection::Handler::on_connection_openImpl(proton::connection& c) 
                             ro.name(info.name);
                         }
                         proton::receiver r = conn_.connection_.open_receiver(info.address, ro);
+                        conn_.applyReceiverMaxMessageSize(r);
                         conn_.receivers_[r.name()] = r;
                         std::lock_guard<std::mutex> lock(conn_.links_mutex_);
                         conn_.receiver_names_.insert(r.name());
@@ -605,6 +607,39 @@ void QoreAmqpConnection::Handler::on_sendableImpl(proton::sender& s) {
 void QoreAmqpConnection::Handler::on_messageImpl(proton::delivery& d, proton::message& m) {
     std::string receiver_name = d.receiver().name();
     ++conn_.messages_received_;
+
+    if (conn_.max_message_size_ > 0) {
+        std::vector<char> encoded = m.encode();
+        if (static_cast<int64>(encoded.size()) > conn_.max_message_size_) {
+            ++conn_.errors_;
+            if (!d.settled()) {
+                d.reject();
+            }
+            std::string err_desc = "received AMQP message of " + std::to_string(encoded.size())
+                + " bytes exceeds maximum allowed size of " + std::to_string(conn_.max_message_size_) + " bytes";
+            if (!conn_.mgmt_receiver_name_.empty() && receiver_name == conn_.mgmt_receiver_name_) {
+                proton::message_id cid = m.correlation_id();
+                if (cid.type() == proton::STRING) {
+                    std::string id = proton::get<std::string>(cid);
+                    std::lock_guard<std::mutex> lock(conn_.recv_mutex_);
+                    if (conn_.mgmt_pending_.count(id)) {
+                        conn_.mgmt_reply_errors_[id] = std::move(err_desc);
+                        conn_.recv_cv_.broadcast();
+                    }
+                }
+                return;
+            }
+            ReceivedMessage err_rm;
+            err_rm.error_code = "AMQP-MESSAGE-TOO-LARGE";
+            err_rm.error_desc = std::move(err_desc);
+            {
+                std::lock_guard<std::mutex> lock(conn_.recv_mutex_);
+                conn_.received_messages_[receiver_name].push(std::move(err_rm));
+                conn_.recv_cv_.broadcast();
+            }
+            return;
+        }
+    }
 
     if (!conn_.mgmt_receiver_name_.empty() && receiver_name == conn_.mgmt_receiver_name_) {
         // a management reply is delivered to the request with the message ID that is its correlation ID; a reply to
@@ -925,7 +960,24 @@ QoreAmqpConnection::QoreAmqpConnection(const QoreHashNode* options, ExceptionSin
 
     v = options->getKeyValue("max_frame_size");
     if (!v.isNullOrNothing()) {
-        max_frame_size_ = static_cast<int>(v.getAsBigInt());
+        int64 mfs = v.getAsBigInt();
+        if (mfs < 0) {
+            xsink->raiseException("AMQP-CONNECTION-ERROR",
+                "max_frame_size must not be negative; got " QLLD, mfs);
+            return;
+        }
+        max_frame_size_ = static_cast<int>(mfs);
+    }
+
+    v = options->getKeyValue("max_message_size");
+    if (!v.isNullOrNothing()) {
+        int64 mms = v.getAsBigInt();
+        if (mms < 0) {
+            xsink->raiseException("AMQP-CONNECTION-ERROR",
+                "max_message_size must not be negative; got " QLLD, mms);
+            return;
+        }
+        max_message_size_ = mms;
     }
 
     v = options->getKeyValue("container_id");
@@ -1925,6 +1977,15 @@ QoreStringNode* QoreAmqpConnection::createSender(const char* address, const Qore
     return new QoreStringNode(state->name);
 }
 
+void QoreAmqpConnection::applyReceiverMaxMessageSize(proton::receiver& r) const {
+    if (max_message_size_ > 0) {
+        pn_link_t* link = proton_unwrap<pn_link_t>(r);
+        if (link) {
+            pn_link_set_max_message_size(link, static_cast<uint64_t>(max_message_size_));
+        }
+    }
+}
+
 QoreStringNode* QoreAmqpConnection::createReceiver(const char* address, const QoreHashNode* opts,
         const QoreHashNode* filter, ExceptionSink* xsink) {
     if (!checkConnected(xsink)) {
@@ -2027,6 +2088,7 @@ QoreStringNode* QoreAmqpConnection::createReceiver(const char* address, const Qo
         ro.source(so);
 
         proton::receiver r = connection_.open_receiver(addr, ro);
+        applyReceiverMaxMessageSize(r);
         st.name = r.name();
         receivers_[st.name] = r;
         {
@@ -2678,6 +2740,11 @@ QoreObject* QoreAmqpConnection::receive(QoreObject* self, const char* receiver_n
         it->second.pop();
     }
 
+    if (!rm.error_code.empty()) {
+        xsink->raiseException(rm.error_code.c_str(), "%s", rm.error_desc.c_str());
+        return nullptr;
+    }
+
     // Create QoreAmqpMessage from the proton message with delivery tag
     proton::binary dtag = rm.tag;
     QoreAmqpMessage* qmsg;
@@ -3286,6 +3353,7 @@ QoreStringNode* QoreAmqpConnection::createDurableReceiver(const char* address,
         ro.name(subscription);
 
         proton::receiver r = connection_.open_receiver(addr, ro);
+        applyReceiverMaxMessageSize(r);
         st.name = r.name();
         receivers_[st.name] = r;
         {
@@ -3572,6 +3640,7 @@ QoreHashNode* QoreAmqpConnection::managementRequest(const std::string& operation
                 so.dynamic(true);
                 ro.source(so);
                 mgmt_receiver_ = connection_.open_receiver("", ro);
+                applyReceiverMaxMessageSize(mgmt_receiver_);
                 mgmt_receiver_name_ = mgmt_receiver_.name();
             }, 10000, "AmqpConnection::managementRequest", xsink)) {
                 if (!*xsink) {
@@ -3627,6 +3696,7 @@ QoreHashNode* QoreAmqpConnection::managementRequest(const std::string& operation
             std::lock_guard<std::mutex> lock(conn.recv_mutex_);
             conn.mgmt_pending_.erase(id);
             conn.mgmt_replies_.erase(id);
+            conn.mgmt_reply_errors_.erase(id);
         }
     } pending_request{*this, id};
 
@@ -3657,17 +3727,28 @@ QoreHashNode* QoreAmqpConnection::managementRequest(const std::string& operation
 
     // Wait for response with timeout and cooperative cancellation
     proton::message response;
+    std::string size_err;
     {
         std::unique_lock<std::mutex> lock(recv_mutex_);
         if (!waitWithCancel(lock, recv_cv_, [this, &state, &id]() {
-            return state->failed || mgmt_replies_.count(id) > 0;
+            return state->failed || mgmt_replies_.count(id) > 0 || mgmt_reply_errors_.count(id) > 0;
         }, 5000, "AmqpConnection::managementRequest", xsink)) {
             // cancelled (exception raised), or timed out: management not supported
             return nullptr;
         }
         if (!state->failed) {
-            response = mgmt_replies_[id];
+            auto eit = mgmt_reply_errors_.find(id);
+            if (eit != mgmt_reply_errors_.end()) {
+                size_err = eit->second;
+            } else {
+                response = mgmt_replies_[id];
+            }
         }
+    }
+
+    if (!size_err.empty()) {
+        xsink->raiseException("AMQP-MESSAGE-TOO-LARGE", "%s", size_err.c_str());
+        return nullptr;
     }
 
     if (state->failed) {

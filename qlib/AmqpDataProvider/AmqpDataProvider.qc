@@ -132,6 +132,13 @@ public class AmqpDataProvider inherits AbstractDataProvider {
                 "default_value": 30000,
                 "example_value": 30000,
             },
+            "max_message_size": <DataProviderOptionInfo>{
+                "display_name": "Maximum message size",
+                "short_desc": "Maximum incoming AMQP message size in bytes",
+                "type": AbstractDataProviderType::get(SoftIntType),
+                "desc": "Maximum size in bytes of an incoming AMQP 1.0 message; `0` (default) means no limit.",
+                "default_value": 0,
+            },
         };
     }
 
@@ -170,6 +177,16 @@ public class AmqpDataProvider inherits AbstractDataProvider {
                 "username": copts.username.toString(),
                 "password": copts.password.toString(),
             });
+        }
+
+        if (exists copts.max_message_size) {
+            if (copts.max_message_size < 0) {
+                throw "CONSTRUCTOR-ERROR", sprintf("max_message_size must not be negative; got %d",
+                    copts.max_message_size);
+            }
+            if (copts.max_message_size > 0) {
+                conn_opts.max_message_size = copts.max_message_size;
+            }
         }
 
         m_client = new Amqp::AmqpClient(conn_opts);

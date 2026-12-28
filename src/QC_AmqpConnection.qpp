@@ -83,6 +83,12 @@ hashdecl Qore::Amqp::AmqpConnectionOptions {
     //! Maximum frame size in bytes
     *int max_frame_size;
 
+    //! Maximum incoming message size in bytes (0 or NOTHING = no limit)
+    /** Advertised to the broker on receiver links via the AMQP 1.0 \c max-message-size attach property
+        and also enforced on receipt, raising \c AMQP-MESSAGE-TOO-LARGE if a peer sends a larger message.
+    */
+    *int max_message_size;
+
     //! Container ID for this connection (auto-generated if not provided)
     *string container_id;
 
