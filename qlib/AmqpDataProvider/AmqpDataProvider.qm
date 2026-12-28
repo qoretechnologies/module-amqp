@@ -28,11 +28,11 @@
 
 %requires(reexport) DataProvider >= 3.13
 %requires(reexport) ConnectionProvider
-%requires amqp
+%requires amqp >= 1.2
 %requires AmqpUtil
 
 module AmqpDataProvider {
-    version = "1.0";
+    version = "1.1";
     desc = "User module providing a data provider API for AMQP 1.0 messaging";
     author = "Qore Technologies, s.r.o.";
     url = "https://github.com/qoretechnologies/module-amqp";
@@ -346,6 +346,15 @@ qdp 'amqp{url=amqp://guest:guest@localhost:5672,use_management=true}' children
 */
 
 /** @page amqpdataproviderreleasenotes AmqpDataProvider Release Notes
+
+    @section amqpdataprovider_v1_1 AmqpDataProvider Module Version 1.1
+    - exposed \c max_message_size on @ref AmqpDataProvider::AmqpDataProviderConnection "AmqpDataProviderConnection"
+      and @ref AmqpDataProvider::AmqpDataProvider "AmqpDataProvider", and forwarded connection options from
+      \c AmqpDataProviderConnection to @ref Amqp::AmqpClient "AmqpClient"
+      (<a href="https://github.com/qoretechnologies/qore/issues/10301">qore#10301</a>)
+    - updated @ref AmqpDataProvider::AmqpEventDataProvider "AmqpEventDataProvider" to continue receiving immediately
+      after \c AMQP-MESSAGE-TOO-LARGE instead of waiting \c ReceiveErrorDelayMs
+      (<a href="https://github.com/qoretechnologies/qore/issues/10301">qore#10301</a>)
 
     @section amqpdataprovider_v1_0 AmqpDataProvider Module Version 1.0
     - initial release

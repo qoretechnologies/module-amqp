@@ -262,6 +262,10 @@ public class AmqpEventDataProvider inherits AbstractDataProvider, DelayedObserva
                 }
                 Logger::LoggerWrapper::error("AmqpEventDataProvider %s: receive error: %s: %s", m_address, ex.err,
                     ex.desc);
+                if (ex.err == "AMQP-MESSAGE-TOO-LARGE") {
+                    # the oversized message was already rejected; continue receiving immediately
+                    continue;
+                }
                 # the connection can be down: wait before receiving again
                 waitBeforeRetry(ReceiveErrorDelayMs);
                 continue;

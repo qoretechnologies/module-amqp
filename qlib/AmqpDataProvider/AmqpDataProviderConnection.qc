@@ -103,7 +103,11 @@ public class AmqpDataProviderConnection inherits ConnectionProvider::AbstractCon
                     "type": "int",
                     "desc": "Maximum size in bytes of an incoming AMQP 1.0 message; `0` (default) means no limit.\n\n"
                         "Advertised to the broker on receiver links via the AMQP 1.0 `max-message-size` attach "
-                        "property and also enforced on message receipt (raising `AMQP-MESSAGE-TOO-LARGE`).",
+                        "property and also enforced on receipt against Qpid Proton's re-encoded message size (which "
+                        "can differ by a few bytes from the wire size). An oversized message is rejected (AMQP 1.0 "
+                        "`Rejected` outcome, so the broker drops it or moves it to its dead-letter queue) and raises "
+                        "`AMQP-MESSAGE-TOO-LARGE`; the limit also applies to management responses such as listing "
+                        "addresses or queues.",
                     "default_value": 0,
                 },
             },

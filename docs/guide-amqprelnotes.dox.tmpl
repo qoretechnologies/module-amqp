@@ -4,6 +4,22 @@
 
     @tableofcontents
 
+    @section amqp_v1_2 amqp Module Version 1.2
+    - added the \c max_message_size option to @ref Qore::Amqp::AmqpConnectionOptions "AmqpConnectionOptions",
+      @ref AmqpDataProvider::AmqpDataProviderConnection "AmqpDataProviderConnection", and
+      @ref AmqpDataProvider::AmqpDataProvider "AmqpDataProvider" (default \c 0 = no limit): advertised on AMQP 1.0
+      receiver links via \c max-message-size and enforced on incoming messages (including management responses)
+      against Qpid Proton's re-encoded message size, settling oversized deliveries as AMQP 1.0 \c Rejected and
+      raising \c AMQP-MESSAGE-TOO-LARGE
+      (<a href="https://github.com/qoretechnologies/qore/issues/10301">qore#10301</a>)
+    - refused negative \c max_frame_size values with \c AMQP-CONNECTION-ERROR
+      (<a href="https://github.com/qoretechnologies/qore/issues/10301">qore#10301</a>)
+    - forwarded connection options from @ref AmqpDataProvider::AmqpDataProviderConnection "AmqpDataProviderConnection"
+      to @ref Amqp::AmqpClient "AmqpClient", and updated
+      @ref AmqpDataProvider::AmqpEventDataProvider "AmqpEventDataProvider" to continue receiving immediately after
+      \c AMQP-MESSAGE-TOO-LARGE instead of waiting \c ReceiveErrorDelayMs
+      (<a href="https://github.com/qoretechnologies/qore/issues/10301">qore#10301</a>)
+
     @section amqp_v1_1_2 amqp Module Version 1.1.2
     - replaced Qpid Proton's uncancellable proactor reconnect timer with a cancellable exponential-backoff loop in
       @ref Qore::Amqp::AmqpConnection "AmqpConnection" so @ref Qore::Amqp::AmqpConnection::close() "close()" and

@@ -14,6 +14,22 @@
 
 %exec-class AmqpConnectionMessageSizeTest
 
+class AmqpTestQueueObserver inherits DataProvider::Observer {
+    private {
+        Queue q;
+    }
+
+    constructor(Queue q) {
+        self.q = q;
+    }
+
+    update(string event_id, hash<auto> data) {
+        if (event_id == EVENT_AMQP_MESSAGE) {
+            q.push({"body": data.body, "ts": now_us()});
+        }
+    }
+}
+
 public class AmqpConnectionMessageSizeTest inherits QUnit::Test {
     private {
         const SaslHdrMechs = binary("AMQP") + <03010000>
@@ -31,6 +47,10 @@ public class AmqpConnectionMessageSizeTest inherits QUnit::Test {
             \connectionBoundaryTest());
         addTestCase("AmqpDataProviderConnection max_message_size=0 allows large messages",
             \unlimitedZeroTest());
+        addTestCase("AmqpEventDataProvider continues immediately after AMQP-MESSAGE-TOO-LARGE",
+            \eventProviderImmediateContinueTest());
+        addTestCase("live broker max_message_size rejection, next delivery, and reconnect",
+            \liveBrokerTest());
         set_return_value(main());
     }
 
@@ -379,5 +399,235 @@ public class AmqpConnectionMessageSizeTest inherits QUnit::Test {
         assertTrue(exists m, "large message received with max_message_size=0");
         assertEq(big, m.getBody(), "large payload intact with max_message_size=0");
         client.accept(m.getDeliveryTag());
+    }
+
+    eventProviderImmediateContinueTest() {
+        # S2: AmqpEventDataProvider::receiveLoop() must continue immediately after AMQP-MESSAGE-TOO-LARGE
+        # without sleeping ReceiveErrorDelayMs (1000ms).
+        string at_limit = strmul("a", Limit - 13);
+        string over_limit = strmul("b", Limit - 12);
+        string recovered = "immediate-next";
+
+        hash<auto> peer = startMockAmqpPeer((at_limit, over_limit, recovered));
+        on_exit peer.stop();
+
+        AmqpDataProviderConnection conn("amqp-ev", "test", sprintf("amqp://127.0.0.1:%d", peer.port), {}, {
+            "max_message_size": Limit,
+        });
+        AmqpClient client = conn.get(True);
+        on_exit client.close();
+
+        AmqpEventDataProvider ev(client, "test-ev-q", 1000);
+        Queue received();
+        ev.registerObserver(new AmqpTestQueueObserver(received));
+        ev.observersReady();
+        on_exit ev.stopEvents();
+
+        hash<auto> first = received.get(5s);
+        assertEq(at_limit, first.body, "first good message received by event provider");
+        hash<auto> second = received.get(5s);
+        assertEq(recovered, second.body, "post-oversize message received by event provider");
+        int elapsed_ms = (second.ts - first.ts).durationMilliseconds();
+        assertLt(750, elapsed_ms, sprintf("event provider did not sleep ReceiveErrorDelayMs (%dms)", elapsed_ms));
+    }
+
+    liveBrokerTest() {
+        *string url = ENV.AMQP_TEST_URL ?? ENV.AMQP_URL;
+        if (!url.val()) {
+            testSkip("AMQP_TEST_URL/AMQP_URL not set; skipping live AMQP 1.0 broker tests");
+        }
+
+        string addr = sprintf("qore.msz.%d.%d", getpid(), rand() % 100000);
+        int live_limit = 256;
+
+        # 1. Oversized message on a real broker: rejected ONCE (not redelivered!) and next normal message arrives
+        {
+            AmqpClient sender(url);
+            sender.connect();
+            on_exit sender.close();
+
+            AmqpDataProviderConnection conn("amqp-live", "test", url, {}, {
+                "max_message_size": live_limit,
+            });
+            AmqpClient receiver = conn.get(True);
+            on_exit receiver.close();
+
+            # Attach receiver first so brokers using multicast/auto-created queues have a consumer bound
+            receiver.receive(addr, 100ms);
+
+            # Send 1 good, 1 oversized, 1 good
+            sender.send(addr, "live-ok-1");
+            sender.send(addr, strmul("X", live_limit * 2));
+            sender.send(addr, "live-ok-2");
+
+            *AmqpMessage m1 = receiver.receive(addr, 5s);
+            assertTrue(exists m1, "live broker: first good message arrived");
+            assertEq("live-ok-1", m1.getBody());
+            receiver.accept(m1.getDeliveryTag());
+
+            # Broker may either drop/refuse on ATTACH max-message-size or deliver and receive our AMQP Rejected outcome.
+            # If delivered, receive() raises AMQP-MESSAGE-TOO-LARGE once, and next receive() gets live-ok-2 (no redelivery loop!).
+            *AmqpMessage m2;
+            bool got_oversize_err = False;
+            try {
+                m2 = receiver.receive(addr, 5s);
+            } catch (hash<ExceptionInfo> ex) {
+                assertEq("AMQP-MESSAGE-TOO-LARGE", ex.err);
+                got_oversize_err = True;
+            }
+            if (got_oversize_err) {
+                m2 = receiver.receive(addr, 5s);
+            }
+            assertTrue(exists m2, "live broker: next good message arrived after oversized message");
+            assertEq("live-ok-2", m2.getBody());
+            receiver.accept(m2.getDeliveryTag());
+
+            # Confirm oversized message is NOT redelivered
+            *AmqpMessage m3 = receiver.receive(addr, 1s);
+            assertNothing(m3, "live broker: rejected oversized message is NOT redelivered");
+        }
+
+        # 2. Reconnect against live broker via loopback TCP proxy keeps max_message_size enforced
+        {
+            hash<UrlInfo> uinfo = parse_url(url);
+            string target_host = uinfo.host ?? "127.0.0.1";
+            int target_port = uinfo.port ?? 5672;
+            string auth_part = uinfo.username.val()
+                ? sprintf("%s:%s@", uinfo.username, uinfo.password ?? "")
+                : "";
+            string raddr = addr + ".reconn";
+
+            Socket proxy_srv();
+            proxy_srv.bindINET("127.0.0.1", 0, True, AF_INET);
+            proxy_srv.listen(8);
+            int pport = proxy_srv.getSocketInfo().port;
+
+            Mutex pm();
+            bool pstop = False;
+            int conn_count = 0;
+            list<Socket> active_sockets = ();
+            Counter pdone(1);
+            background sub () {
+                on_exit pdone.dec();
+                while (True) {
+                    {
+                        AutoLock al(pm);
+                        if (pstop) { return; }
+                    }
+                    *Socket client_s;
+                    try { client_s = proxy_srv.accept(50ms); } catch () { return; }
+                    if (!client_s) { continue; }
+                    Socket backend_s();
+                    try {
+                        backend_s.connect(sprintf("%s:%d", target_host, target_port), 5s);
+                    } catch () {
+                        try { client_s.close(); } catch () {}
+                        continue;
+                    }
+                    {
+                        AutoLock al(pm);
+                        ++conn_count;
+                        active_sockets += (client_s, backend_s);
+                    }
+                    code pipe = sub (Socket src, Socket dst) {
+                        on_exit {
+                            try { src.close(); } catch () {}
+                            try { dst.close(); } catch () {}
+                        }
+                        while (True) {
+                            try {
+                                *binary b = src.recvBinary(0, 200ms);
+                                if (!b || !b.size()) { return; }
+                                dst.send(b, 5s);
+                            } catch (hash<ExceptionInfo> ex) {
+                                if (ex.err == "SOCKET-TIMEOUT") {
+                                    AutoLock al(pm);
+                                    if (pstop) { return; }
+                                    continue;
+                                }
+                                return;
+                            }
+                        }
+                    };
+                    background pipe(client_s, backend_s);
+                    background pipe(backend_s, client_s);
+                }
+            }();
+            on_exit {
+                {
+                    AutoLock al(pm);
+                    pstop = True;
+                    foreach Socket s in (active_sockets) {
+                        try { s.close(); } catch () {}
+                    }
+                }
+                try { proxy_srv.close(); } catch () {}
+                pdone.waitForZero(10s);
+            }
+
+            AmqpClient sender(url);
+            sender.connect();
+            on_exit sender.close();
+
+            AmqpClient receiver(<AmqpConnectionOptions>{
+                "url": sprintf("amqp://%s127.0.0.1:%d", auth_part, pport),
+                "reconnect": True,
+                "max_reconnect_attempts": 10,
+                "reconnect_delay_ms": 100,
+                "max_message_size": live_limit,
+            });
+            receiver.connect();
+            on_exit receiver.close();
+
+            # Establish receiver link before drop (attach first)
+            receiver.receive(raddr, 100ms);
+            sender.send(raddr, "pre-drop");
+            *AmqpMessage pre = receiver.receive(raddr, 5s);
+            assertTrue(exists pre, "pre-drop message received");
+            assertEq("pre-drop", pre.getBody());
+            receiver.accept(pre.getDeliveryTag());
+
+            # Force TCP disconnect through proxy
+            {
+                AutoLock al(pm);
+                foreach Socket s in (active_sockets) {
+                    try { s.close(); } catch () {}
+                }
+                active_sockets = ();
+            }
+
+            # Wait for Proton to reconnect through proxy
+            date deadline = now_us() + 10s;
+            while (now_us() < deadline) {
+                int cc;
+                {
+                    AutoLock al(pm);
+                    cc = conn_count;
+                }
+                if (cc >= 2 && receiver.isConnected()) {
+                    break;
+                }
+                usleep(100ms);
+            }
+            assertTrue(receiver.isConnected(), "receiver reconnected after TCP drop");
+
+            # Verify max_message_size is STILL enforced after reconnect
+            sender.send(raddr, strmul("Y", live_limit * 2));
+            sender.send(raddr, "post-reconn-ok");
+            *AmqpMessage post;
+            bool got_err = False;
+            try {
+                post = receiver.receive(raddr, 5s);
+            } catch (hash<ExceptionInfo> ex) {
+                assertEq("AMQP-MESSAGE-TOO-LARGE", ex.err);
+                got_err = True;
+            }
+            if (got_err) {
+                post = receiver.receive(raddr, 5s);
+            }
+            assertTrue(exists post, "post-reconnect good message arrived");
+            assertEq("post-reconn-ok", post.getBody());
+            receiver.accept(post.getDeliveryTag());
+        }
     }
 }

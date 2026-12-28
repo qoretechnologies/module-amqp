@@ -136,7 +136,10 @@ public class AmqpDataProvider inherits AbstractDataProvider {
                 "display_name": "Maximum message size",
                 "short_desc": "Maximum incoming AMQP message size in bytes",
                 "type": AbstractDataProviderType::get(SoftIntType),
-                "desc": "Maximum size in bytes of an incoming AMQP 1.0 message; `0` (default) means no limit.",
+                "desc": "Maximum size in bytes of an incoming AMQP 1.0 message; `0` (default) means no limit. "
+                    "Checked against Qpid Proton's re-encoded message size (which can differ by a few bytes from "
+                    "the wire size); oversized messages are rejected (dropped or dead-lettered by the broker) and "
+                    "raise `AMQP-MESSAGE-TOO-LARGE`. Also applies to management responses such as listing addresses.",
                 "default_value": 0,
             },
         };
