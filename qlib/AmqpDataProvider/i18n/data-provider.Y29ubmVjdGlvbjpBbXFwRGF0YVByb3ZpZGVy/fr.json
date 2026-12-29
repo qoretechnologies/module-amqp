@@ -23,6 +23,18 @@
           "source": "AMQP addresses to expose as providers",
           "message": "Adresses AMQP à exposer en tant que fournisseurs"
         },
+        "connection.QW1xcERhdGFQcm92aWRlcg.scheme.QW1xcERhdGFQcm92aWRlckNvbm5lY3Rpb24.option.bWF4X21lc3NhZ2Vfc2l6ZQ.desc": {
+          "source": "Maximum size in bytes of an incoming AMQP 1.0 message; `0` (default) means no limit.\n\nAdvertised to the broker on receiver links via the AMQP 1.0 `max-message-size` attach property and also enforced on receipt against Qpid Proton's re-encoded message size (which can differ by a few bytes from the wire size). An oversized message is rejected (AMQP 1.0 `Rejected` outcome, so the broker drops it or moves it to its dead-letter queue) and raises `AMQP-MESSAGE-TOO-LARGE`; the limit also applies to management responses such as listing addresses or queues.",
+          "message": "Taille maximale en octets d'un message AMQP 1.0 entrant ; `0` (par défaut) signifie aucune limite.\n\nAnnoncée au broker sur les liens de réception via la propriété d'attachement AMQP 1.0 `max-message-size` et également appliquée à la réception sur la taille réencodée par Qpid Proton (qui peut différer de quelques octets de la taille sur le réseau). Un message trop volumineux est rejeté (résultat AMQP 1.0 `Rejected`, de sorte que le broker le supprime ou le déplace vers sa file de lettres mortes) et lève `AMQP-MESSAGE-TOO-LARGE` ; la limite s'applique aussi aux réponses de gestion telles que la liste des adresses ou des files."
+        },
+        "connection.QW1xcERhdGFQcm92aWRlcg.scheme.QW1xcERhdGFQcm92aWRlckNvbm5lY3Rpb24.option.bWF4X21lc3NhZ2Vfc2l6ZQ.display_name": {
+          "source": "Maximum message size",
+          "message": "Taille maximale de message"
+        },
+        "connection.QW1xcERhdGFQcm92aWRlcg.scheme.QW1xcERhdGFQcm92aWRlckNvbm5lY3Rpb24.option.bWF4X21lc3NhZ2Vfc2l6ZQ.short_desc": {
+          "source": "Maximum incoming AMQP message size in bytes",
+          "message": "Taille maximale en octets d'un message AMQP entrant"
+        },
         "connection.QW1xcERhdGFQcm92aWRlcg.scheme.QW1xcERhdGFQcm92aWRlckNvbm5lY3Rpb24.option.dGltZW91dF9tcw.desc": {
           "source": "Maximum time in milliseconds to wait for AMQP operations.\n\nIncrease for high-latency networks or heavily loaded brokers.",
           "message": "Durée maximale en millisecondes à attendre pour les opérations AMQP.\n\nAugmentez cette valeur pour les réseaux à forte latence ou les brokers très sollicités."

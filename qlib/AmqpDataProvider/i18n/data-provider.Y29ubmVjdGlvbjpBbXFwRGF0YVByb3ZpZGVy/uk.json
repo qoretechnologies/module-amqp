@@ -23,6 +23,18 @@
           "source": "AMQP addresses to expose as providers",
           "message": "Адреси AMQP для відображення як постачальників"
         },
+        "connection.QW1xcERhdGFQcm92aWRlcg.scheme.QW1xcERhdGFQcm92aWRlckNvbm5lY3Rpb24.option.bWF4X21lc3NhZ2Vfc2l6ZQ.desc": {
+          "source": "Maximum size in bytes of an incoming AMQP 1.0 message; `0` (default) means no limit.\n\nAdvertised to the broker on receiver links via the AMQP 1.0 `max-message-size` attach property and also enforced on receipt against Qpid Proton's re-encoded message size (which can differ by a few bytes from the wire size). An oversized message is rejected (AMQP 1.0 `Rejected` outcome, so the broker drops it or moves it to its dead-letter queue) and raises `AMQP-MESSAGE-TOO-LARGE`; the limit also applies to management responses such as listing addresses or queues.",
+          "message": "Максимальний розмір вхідного повідомлення AMQP 1.0 у байтах; `0` (за замовчуванням) означає без обмежень.\n\nПовідомляється брокеру на приймальних каналах через властивість приєднання AMQP 1.0 `max-message-size`, а також застосовується під час отримання щодо повторно закодованого розміру повідомлення в Qpid Proton (який може відрізнятися на кілька байтів від розміру в мережі). Надто велике повідомлення відхиляється (результат AMQP 1.0 `Rejected`, тому брокер відкидає його або переміщує до черги недоставлених повідомлень) і викликає `AMQP-MESSAGE-TOO-LARGE`; обмеження також застосовується до відповідей керування, таких як отримання списку адрес або черг."
+        },
+        "connection.QW1xcERhdGFQcm92aWRlcg.scheme.QW1xcERhdGFQcm92aWRlckNvbm5lY3Rpb24.option.bWF4X21lc3NhZ2Vfc2l6ZQ.display_name": {
+          "source": "Maximum message size",
+          "message": "Максимальний розмір повідомлення"
+        },
+        "connection.QW1xcERhdGFQcm92aWRlcg.scheme.QW1xcERhdGFQcm92aWRlckNvbm5lY3Rpb24.option.bWF4X21lc3NhZ2Vfc2l6ZQ.short_desc": {
+          "source": "Maximum incoming AMQP message size in bytes",
+          "message": "Максимальний розмір вхідного повідомлення AMQP у байтах"
+        },
         "connection.QW1xcERhdGFQcm92aWRlcg.scheme.QW1xcERhdGFQcm92aWRlckNvbm5lY3Rpb24.option.dGltZW91dF9tcw.desc": {
           "source": "Maximum time in milliseconds to wait for AMQP operations.\n\nIncrease for high-latency networks or heavily loaded brokers.",
           "message": "Максимальний час очікування в мілісекундах для операцій AMQP.\n\nЗбільште для мереж з високою затримкою або перенавантажених брокерів."
