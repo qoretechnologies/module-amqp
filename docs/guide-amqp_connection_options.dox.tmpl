@@ -11,6 +11,7 @@
     |\c heartbeat|int|0|Heartbeat interval in seconds
     |\c idle_timeout|int|0|Idle timeout in milliseconds
     |\c max_frame_size|int|0|Maximum frame size in bytes
+    |\c max_message_size|int|0|Maximum incoming message size in bytes (0 = no limit); checked against Proton's re-encoded size (may differ by a few bytes from wire size); oversized messages are settled as AMQP 1.0 \c Rejected (dropped or dead-lettered by the broker) and raise \c AMQP-MESSAGE-TOO-LARGE; also applies to management responses
     |\c container_id|string|auto|Container identifier
     |\c virtual_host|string|—|Virtual host name
     |\c reconnect|bool|False|Enable automatic reconnection

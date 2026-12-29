@@ -27,6 +27,18 @@
           "source": "Comma-separated list of AMQP addresses (queues or topics) to expose as child data providers.\n\nEach address supports sending messages and receiving events.",
           "message": "Comma-separated list of AMQP addresses (queues or topics) to expose as child data providers.\n\nEach address supports sending messages and receiving events."
         },
+        "connection.QW1xcERhdGFQcm92aWRlcg.scheme.QW1xcERhdGFQcm92aWRlckNvbm5lY3Rpb24.option.bWF4X21lc3NhZ2Vfc2l6ZQ.display_name": {
+          "source": "Maximum message size",
+          "message": "Maximum message size"
+        },
+        "connection.QW1xcERhdGFQcm92aWRlcg.scheme.QW1xcERhdGFQcm92aWRlckNvbm5lY3Rpb24.option.bWF4X21lc3NhZ2Vfc2l6ZQ.short_desc": {
+          "source": "Maximum incoming AMQP message size in bytes",
+          "message": "Maximum incoming AMQP message size in bytes"
+        },
+        "connection.QW1xcERhdGFQcm92aWRlcg.scheme.QW1xcERhdGFQcm92aWRlckNvbm5lY3Rpb24.option.bWF4X21lc3NhZ2Vfc2l6ZQ.desc": {
+          "source": "Maximum size in bytes of an incoming AMQP 1.0 message; `0` (default) means no limit.\n\nAdvertised to the broker on receiver links via the AMQP 1.0 `max-message-size` attach property and also enforced on receipt against Qpid Proton's re-encoded message size (which can differ by a few bytes from the wire size). An oversized message is rejected (AMQP 1.0 `Rejected` outcome, so the broker drops it or moves it to its dead-letter queue) and raises `AMQP-MESSAGE-TOO-LARGE`; the limit also applies to management responses such as listing addresses or queues.",
+          "message": "Maximum size in bytes of an incoming AMQP 1.0 message; `0` (default) means no limit.\n\nAdvertised to the broker on receiver links via the AMQP 1.0 `max-message-size` attach property and also enforced on receipt against Qpid Proton's re-encoded message size (which can differ by a few bytes from the wire size). An oversized message is rejected (AMQP 1.0 `Rejected` outcome, so the broker drops it or moves it to its dead-letter queue) and raises `AMQP-MESSAGE-TOO-LARGE`; the limit also applies to management responses such as listing addresses or queues."
+        },
         "connection.QW1xcERhdGFQcm92aWRlcg.scheme.QW1xcERhdGFQcm92aWRlckNvbm5lY3Rpb24.option.dGltZW91dF9tcw.display_name": {
           "source": "Operation timeout",
           "message": "Operation timeout"

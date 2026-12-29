@@ -23,6 +23,18 @@
           "source": "AMQP addresses to expose as providers",
           "message": "데이터 공급자로 노출할 AMQP 주소"
         },
+        "connection.QW1xcERhdGFQcm92aWRlcg.scheme.QW1xcERhdGFQcm92aWRlckNvbm5lY3Rpb24.option.bWF4X21lc3NhZ2Vfc2l6ZQ.desc": {
+          "source": "Maximum size in bytes of an incoming AMQP 1.0 message; `0` (default) means no limit.\n\nAdvertised to the broker on receiver links via the AMQP 1.0 `max-message-size` attach property and also enforced on receipt against Qpid Proton's re-encoded message size (which can differ by a few bytes from the wire size). An oversized message is rejected (AMQP 1.0 `Rejected` outcome, so the broker drops it or moves it to its dead-letter queue) and raises `AMQP-MESSAGE-TOO-LARGE`; the limit also applies to management responses such as listing addresses or queues.",
+          "message": "수신 AMQP 1.0 메시지의 최대 크기(바이트)입니다. `0`(기본값)은 제한 없음을 의미합니다.\n\nAMQP 1.0 `max-message-size` 연결 속성을 통해 수신 링크에서 브로커에 알리며, 수신 시 Qpid Proton이 다시 인코딩한 메시지 크기(전송 크기와 몇 바이트 다를 수 있음)에 대해서도 적용됩니다. 크기 초과 메시지는 거부되어(AMQP 1.0 `Rejected` 결과로 브로커가 폐기하거나 데드 레터 큐로 이동) `AMQP-MESSAGE-TOO-LARGE`가 발생합니다. 이 제한은 주소나 큐 목록 조회와 같은 관리 응답에도 적용됩니다."
+        },
+        "connection.QW1xcERhdGFQcm92aWRlcg.scheme.QW1xcERhdGFQcm92aWRlckNvbm5lY3Rpb24.option.bWF4X21lc3NhZ2Vfc2l6ZQ.display_name": {
+          "source": "Maximum message size",
+          "message": "최대 메시지 크기"
+        },
+        "connection.QW1xcERhdGFQcm92aWRlcg.scheme.QW1xcERhdGFQcm92aWRlckNvbm5lY3Rpb24.option.bWF4X21lc3NhZ2Vfc2l6ZQ.short_desc": {
+          "source": "Maximum incoming AMQP message size in bytes",
+          "message": "수신 AMQP 메시지의 최대 크기(바이트)"
+        },
         "connection.QW1xcERhdGFQcm92aWRlcg.scheme.QW1xcERhdGFQcm92aWRlckNvbm5lY3Rpb24.option.dGltZW91dF9tcw.desc": {
           "source": "Maximum time in milliseconds to wait for AMQP operations.\n\nIncrease for high-latency networks or heavily loaded brokers.",
           "message": "AMQP 작업을 대기하는 최대 시간(밀리초 단위).\n\n고지연 네트워크 또는 과부하된 브로커의 경우 증가시킵니다."

@@ -23,6 +23,18 @@
           "source": "AMQP addresses to expose as providers",
           "message": "データプロバイダとして公開するAMQPアドレス"
         },
+        "connection.QW1xcERhdGFQcm92aWRlcg.scheme.QW1xcERhdGFQcm92aWRlckNvbm5lY3Rpb24.option.bWF4X21lc3NhZ2Vfc2l6ZQ.desc": {
+          "source": "Maximum size in bytes of an incoming AMQP 1.0 message; `0` (default) means no limit.\n\nAdvertised to the broker on receiver links via the AMQP 1.0 `max-message-size` attach property and also enforced on receipt against Qpid Proton's re-encoded message size (which can differ by a few bytes from the wire size). An oversized message is rejected (AMQP 1.0 `Rejected` outcome, so the broker drops it or moves it to its dead-letter queue) and raises `AMQP-MESSAGE-TOO-LARGE`; the limit also applies to management responses such as listing addresses or queues.",
+          "message": "受信 AMQP 1.0 メッセージの最大サイズ（バイト単位）。`0`（デフォルト）は無制限を意味する。\n\nAMQP 1.0 の `max-message-size` アタッチプロパティによって受信リンク上でブローカーに通知され、受信時にも Qpid Proton により再エンコードされたメッセージサイズ（ワイヤサイズとは数バイト異なる場合がある）に対して適用される。サイズ超過メッセージは拒否され（AMQP 1.0 の `Rejected` 結果となり、ブローカーにより破棄またはデッドレターキューへ移動される）、`AMQP-MESSAGE-TOO-LARGE` が送出される。この上限はアドレスやキューの一覧取得などの管理応答にも適用される。"
+        },
+        "connection.QW1xcERhdGFQcm92aWRlcg.scheme.QW1xcERhdGFQcm92aWRlckNvbm5lY3Rpb24.option.bWF4X21lc3NhZ2Vfc2l6ZQ.display_name": {
+          "source": "Maximum message size",
+          "message": "最大メッセージサイズ"
+        },
+        "connection.QW1xcERhdGFQcm92aWRlcg.scheme.QW1xcERhdGFQcm92aWRlckNvbm5lY3Rpb24.option.bWF4X21lc3NhZ2Vfc2l6ZQ.short_desc": {
+          "source": "Maximum incoming AMQP message size in bytes",
+          "message": "受信 AMQP メッセージの最大サイズ（バイト単位）"
+        },
         "connection.QW1xcERhdGFQcm92aWRlcg.scheme.QW1xcERhdGFQcm92aWRlckNvbm5lY3Rpb24.option.dGltZW91dF9tcw.desc": {
           "source": "Maximum time in milliseconds to wait for AMQP operations.\n\nIncrease for high-latency networks or heavily loaded brokers.",
           "message": "AMQP操作の待機時間の最大値（ミリ秒単位）。\n\n高遅延ネットワークまたは負荷の高いブローカーでは、値を増やす。"

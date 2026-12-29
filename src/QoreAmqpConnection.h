@@ -77,6 +77,9 @@
 struct ReceivedMessage {
     proton::message msg;
     proton::binary tag;
+    //! Non-empty when a received delivery was refused (e.g. AMQP-MESSAGE-TOO-LARGE)
+    std::string error_code;
+    std::string error_desc;
 };
 
 //! Wraps a proton::container + proton::messaging_handler for AMQP 1.0 connections
@@ -555,6 +558,9 @@ private:
     DLLLOCAL QoreHashNode* managementRequest(const std::string& operation,
         const std::string& type, const std::string& name, ExceptionSink* xsink);
 
+    //! Applies the configured max_message_size (if > 0) to a receiver link's AMQP 1.0 attach property
+    DLLLOCAL void applyReceiverMaxMessageSize(proton::receiver& r) const;
+
     // Connection options
     QoreAmqpParsedUrl parsed_url_;
     std::string container_id_;
@@ -562,6 +568,7 @@ private:
     int heartbeat_ = 0;
     int idle_timeout_ = 0;
     int max_frame_size_ = 0;
+    int64 max_message_size_ = 0;
     bool reconnect_ = false;
     int max_reconnect_attempts_ = 0;
     int reconnect_delay_ms_ = 1000;
@@ -759,6 +766,8 @@ private:
     std::set<std::string> mgmt_pending_;
     //! replies by the message ID of their request (the correlation ID of the reply)
     std::map<std::string, proton::message> mgmt_replies_;
+    //! errors for refused management replies by request message ID (e.g. oversized reply)
+    std::map<std::string, std::string> mgmt_reply_errors_;
     //! the counter for management request message IDs
     std::atomic<int64> mgmt_request_counter_{0};
 

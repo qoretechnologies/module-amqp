@@ -23,6 +23,18 @@
           "source": "AMQP addresses to expose as providers",
           "message": "AMQP adresy na vystavenie ako dodávateľov"
         },
+        "connection.QW1xcERhdGFQcm92aWRlcg.scheme.QW1xcERhdGFQcm92aWRlckNvbm5lY3Rpb24.option.bWF4X21lc3NhZ2Vfc2l6ZQ.desc": {
+          "source": "Maximum size in bytes of an incoming AMQP 1.0 message; `0` (default) means no limit.\n\nAdvertised to the broker on receiver links via the AMQP 1.0 `max-message-size` attach property and also enforced on receipt against Qpid Proton's re-encoded message size (which can differ by a few bytes from the wire size). An oversized message is rejected (AMQP 1.0 `Rejected` outcome, so the broker drops it or moves it to its dead-letter queue) and raises `AMQP-MESSAGE-TOO-LARGE`; the limit also applies to management responses such as listing addresses or queues.",
+          "message": "Maximálna veľkosť prichádzajúcej správy AMQP 1.0 v bajtoch; `0` (predvolené) znamená bez obmedzenia.\n\nOznamuje sa brokeru na prijímacích spojeniach prostredníctvom vlastnosti pripojenia AMQP 1.0 `max-message-size` a zároveň sa uplatňuje pri prijatí voči znova zakódovanej veľkosti správy v Qpid Proton (ktorá sa môže od veľkosti na sieti o niekoľko bajtov líšiť). Nadmerná správa je odmietnutá (výsledok AMQP 1.0 `Rejected`, takže ju broker zahodí alebo presunie do frontu nedoručiteľných správ) a vyvolá `AMQP-MESSAGE-TOO-LARGE`; limit platí aj pre odpovede správy, ako je výpis adries alebo frontov."
+        },
+        "connection.QW1xcERhdGFQcm92aWRlcg.scheme.QW1xcERhdGFQcm92aWRlckNvbm5lY3Rpb24.option.bWF4X21lc3NhZ2Vfc2l6ZQ.display_name": {
+          "source": "Maximum message size",
+          "message": "Maximálna veľkosť správy"
+        },
+        "connection.QW1xcERhdGFQcm92aWRlcg.scheme.QW1xcERhdGFQcm92aWRlckNvbm5lY3Rpb24.option.bWF4X21lc3NhZ2Vfc2l6ZQ.short_desc": {
+          "source": "Maximum incoming AMQP message size in bytes",
+          "message": "Maximálna veľkosť prichádzajúcej správy AMQP v bajtoch"
+        },
         "connection.QW1xcERhdGFQcm92aWRlcg.scheme.QW1xcERhdGFQcm92aWRlckNvbm5lY3Rpb24.option.dGltZW91dF9tcw.desc": {
           "source": "Maximum time in milliseconds to wait for AMQP operations.\n\nIncrease for high-latency networks or heavily loaded brokers.",
           "message": "Maximálny čas v milisekundách, počas ktorého sa čaká na AMQP operácie.\n\nZvýšiť pre siete s vysokou latenciou alebo pre preťažené brokery."

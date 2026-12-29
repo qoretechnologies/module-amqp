@@ -23,6 +23,18 @@
           "source": "AMQP addresses to expose as providers",
           "message": "用於公開為提供者的 AMQP 位址"
         },
+        "connection.QW1xcERhdGFQcm92aWRlcg.scheme.QW1xcERhdGFQcm92aWRlckNvbm5lY3Rpb24.option.bWF4X21lc3NhZ2Vfc2l6ZQ.desc": {
+          "source": "Maximum size in bytes of an incoming AMQP 1.0 message; `0` (default) means no limit.\n\nAdvertised to the broker on receiver links via the AMQP 1.0 `max-message-size` attach property and also enforced on receipt against Qpid Proton's re-encoded message size (which can differ by a few bytes from the wire size). An oversized message is rejected (AMQP 1.0 `Rejected` outcome, so the broker drops it or moves it to its dead-letter queue) and raises `AMQP-MESSAGE-TOO-LARGE`; the limit also applies to management responses such as listing addresses or queues.",
+          "message": "傳入 AMQP 1.0 訊息的最大大小（位元組）；`0`（預設值）表示無限制。\n\n會透過 AMQP 1.0 的 `max-message-size` 連結屬性在接收連線上通知代理伺服器，並於接收時針對 Qpid Proton 重新編碼後的訊息大小強制執行（可能與線路傳輸大小相差數個位元組）。超大訊息將被拒絕（AMQP 1.0 的 `Rejected` 結果，使代理伺服器將其丟棄或移至死信佇列），並拋出 `AMQP-MESSAGE-TOO-LARGE`；此限制也適用於管理回應，例如列出位址或佇列。"
+        },
+        "connection.QW1xcERhdGFQcm92aWRlcg.scheme.QW1xcERhdGFQcm92aWRlckNvbm5lY3Rpb24.option.bWF4X21lc3NhZ2Vfc2l6ZQ.display_name": {
+          "source": "Maximum message size",
+          "message": "最大訊息大小"
+        },
+        "connection.QW1xcERhdGFQcm92aWRlcg.scheme.QW1xcERhdGFQcm92aWRlckNvbm5lY3Rpb24.option.bWF4X21lc3NhZ2Vfc2l6ZQ.short_desc": {
+          "source": "Maximum incoming AMQP message size in bytes",
+          "message": "傳入 AMQP 訊息的最大大小（位元組）"
+        },
         "connection.QW1xcERhdGFQcm92aWRlcg.scheme.QW1xcERhdGFQcm92aWRlckNvbm5lY3Rpb24.option.dGltZW91dF9tcw.desc": {
           "source": "Maximum time in milliseconds to wait for AMQP operations.\n\nIncrease for high-latency networks or heavily loaded brokers.",
           "message": "AMQP 操作最大等待時間（毫秒）。\n\n高延遲網路或負載過重的代理伺服器請增加此值。"
