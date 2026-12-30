@@ -34,6 +34,16 @@ AmqpConnection sub make_conn(string url, *string mech, *string user, *string pas
 string sub inspect_lent(AmqpConnection c) {
     return c.className();
 }
+
+string sub connect_no_mech(string url) {
+    AmqpConnection c(<AmqpConnectionOptions>{\"url\": url});
+    try {
+        c.connect();
+        return \"CONNECTED\";
+    } catch (hash<ExceptionInfo> ex) {
+        return ex.err + \": \" + ex.desc;
+    }
+}
 ";
     }
 
@@ -41,6 +51,8 @@ string sub inspect_lent(AmqpConnection c) {
         addTestCase("sandboxed callers cannot configure GSSAPI or EXTERNAL without client cert", \sandboxRefusedTest());
         addTestCase("sandboxed callers can configure EXTERNAL with client cert+key and explicit mechs",
             \sandboxAllowedTest());
+        addTestCase("sandboxed caller without sasl.mechanism refuses EXTERNAL-only server on wire",
+            \wireExternalOnlyNoMechTest());
         addTestCase("host code and PO_NO_* alone without SandboxManager are unchanged", \hostAndParseOptionsOnlyTest());
         addTestCase("host connection lent to sandbox keeps host settings", \lentConnectionTest());
         set_return_value(main());
@@ -95,6 +107,39 @@ string sub inspect_lent(AmqpConnection c) {
         AmqpConnection noMechMtls = p.callFunction("make_conn", "amqps://127.0.0.1:5671", NOTHING,
             NOTHING, NOTHING, "/tmp/client.pem", "/tmp/client.key");
         assertEq("AmqpConnection", noMechMtls.className());
+    }
+
+    wireExternalOnlyNoMechTest() {
+        # AMQP 1.0 SASL header + SASL-Mechanisms frame advertising only EXTERNAL
+        binary saslHeader = <414d515003010000>;
+        binary saslMechsExternalOnly = <0000001b02010000005340c00e01e00b01a30845585445524e414c>;
+
+        Socket srv();
+        srv.bind("127.0.0.1:0", True);
+        srv.listen();
+        on_exit srv.close();
+        int port = srv.getSocketInfo().port;
+
+        Counter done(1);
+        background sub () {
+            on_exit done.dec();
+            try {
+                Socket peer = srv.accept(5s);
+                on_exit peer.close();
+                # Read client SASL header (8 bytes), reply with SASL header + EXTERNAL-only mechanisms
+                peer.recvBinary(8, 3s);
+                peer.send(saslHeader + saslMechsExternalOnly, 3s);
+                try { peer.recvBinary(1, 2s); } catch () {}
+            } catch () {}
+        }();
+
+        Program p = makeProgram("sandboxed");
+        string res = p.callFunction("connect_no_mech", sprintf("amqp://127.0.0.1:%d", port));
+        done.waitForZero(5s);
+        assertRegex("Authentication failed \\[mech=none\\]", res,
+            sprintf("sandboxed caller without sasl.mechanism rejects EXTERNAL-only server (res=%y)", res));
+        assertNRegex("SASL\\(-4\\): no mechanism available", res,
+            sprintf("sandboxed allowlist filtered EXTERNAL before Cyrus SASL fallback (res=%y)", res));
     }
 
     hostAndParseOptionsOnlyTest() {
