@@ -786,7 +786,7 @@ hash<AmqpConnectionStats> AmqpConnection::getStatistics() [flags=RET_VALUE_ONLY]
     @par Example:
     @code{.py}
 list<hash<auto>> events = conn.getConnectionEvents();
-for (hash<auto> ev in events) {
+foreach hash<auto> ev in (events) {
     printf("Event: %s at %y\n", ev.event, ev.timestamp);
 }
     @endcode
