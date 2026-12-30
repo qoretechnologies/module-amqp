@@ -4,6 +4,12 @@
 
     @tableofcontents
 
+    @section amqp_v1_3 amqp Module Version 1.3
+    - for code governed by a sandbox, @ref Qore::Amqp::AmqpSaslOptions "AmqpSaslOptions::mechanism" refuses SASL
+      mechanisms outside explicit-credential / anonymous mechanisms (such as \c GSSAPI, \c GSS-SPNEGO, and \c GS2-*)
+      with \c AMQP-OPTION-ERROR, allows \c EXTERNAL only when the caller supplies \c ssl.client_cert and
+      \c ssl.client_key over \c amqps://, and refuses non-string values of \c sasl.mechanism
+
     @section amqp_v1_2 amqp Module Version 1.2
     - added the \c max_message_size option to @ref Qore::Amqp::AmqpConnectionOptions "AmqpConnectionOptions",
       @ref AmqpDataProvider::AmqpDataProviderConnection "AmqpDataProviderConnection", and

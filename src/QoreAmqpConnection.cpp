@@ -237,6 +237,12 @@ void QoreAmqpConnection::Handler::on_container_startImpl(proton::container& c) {
     }
     if (!conn_.sasl_mechanism_.empty()) {
         co.sasl_allowed_mechs(conn_.sasl_mechanism_);
+    } else if (conn_.sandboxed_) {
+        bool has_client_cert = conn_.parsed_url_.tls
+            && !conn_.ssl_client_cert_.empty() && !conn_.ssl_client_key_.empty();
+        co.sasl_allowed_mechs(has_client_cert
+            ? "ANONYMOUS PLAIN SCRAM-SHA-1 SCRAM-SHA-256 SCRAM-SHA-512 CRAM-MD5 DIGEST-MD5 XOAUTH2 OAUTHBEARER EXTERNAL"
+            : "ANONYMOUS PLAIN SCRAM-SHA-1 SCRAM-SHA-256 SCRAM-SHA-512 CRAM-MD5 DIGEST-MD5 XOAUTH2 OAUTHBEARER");
     }
 
     // Heartbeat
@@ -1060,6 +1066,11 @@ QoreAmqpConnection::QoreAmqpConnection(const QoreHashNode* options, ExceptionSin
         }
     }
 
+    {
+        QoreSandboxManagerHelper smh(QoreSandboxManagerHelper::Policy);
+        sandboxed_ = (bool)smh;
+    }
+
     // Extract SASL options
     v = options->getKeyValue("sasl");
     if (!v.isNullOrNothing()) {
@@ -1070,6 +1081,38 @@ QoreAmqpConnection::QoreAmqpConnection(const QoreHashNode* options, ExceptionSin
                 if (sv.getType() == NT_STRING) {
                     QoreStringValueHelper s(sv);
                     sasl_mechanism_.assign(s->c_str(), s->size());
+                } else if (sandboxed_) {
+                    xsink->raiseException("AMQP-OPTION-ERROR",
+                        "option 'sasl.mechanism' must be a string for sandboxed code");
+                    return;
+                }
+            }
+            if (sandboxed_ && !sasl_mechanism_.empty()) {
+                bool has_client_cert = parsed_url_.tls
+                    && !ssl_client_cert_.empty() && !ssl_client_key_.empty();
+                static const char* const allowed_mechs[] = {
+                    "ANONYMOUS", "PLAIN", "SCRAM-SHA-1", "SCRAM-SHA-256", "SCRAM-SHA-512",
+                    "CRAM-MD5", "DIGEST-MD5", "XOAUTH2", "OAUTHBEARER",
+                };
+                std::istringstream iss(sasl_mechanism_);
+                std::string tok;
+                while (iss >> tok) {
+                    bool ok = false;
+                    if (!strcasecmp(tok.c_str(), "EXTERNAL")) {
+                        ok = has_client_cert;
+                    } else {
+                        for (const char* a : allowed_mechs) {
+                            if (!strcasecmp(tok.c_str(), a)) {
+                                ok = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!ok) {
+                        xsink->raiseException("AMQP-OPTION-ERROR",
+                            "option 'sasl.mechanism' value '%s' is not allowed for sandboxed code", tok.c_str());
+                        return;
+                    }
                 }
             }
             sv = sasl->getKeyValue("username");

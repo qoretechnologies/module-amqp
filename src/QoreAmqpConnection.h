@@ -583,6 +583,7 @@ private:
     std::string sasl_mechanism_;
     std::string sasl_username_;
     std::string sasl_password_;
+    bool sandboxed_ = false;
 
     // Proton objects
     Handler handler_;

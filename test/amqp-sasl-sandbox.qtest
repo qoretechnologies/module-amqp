@@ -1,0 +1,118 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+
+%modern
+%no-child-restrictions
+%prepend-module-path "${SCRIPT_DIR}/../build"
+%requires QUnit
+%requires amqp
+
+%exec-class AmqpSaslSandboxTest
+
+class AmqpSaslSandboxTest inherits QUnit::Test {
+    public {
+        const Source = "%modern
+AmqpConnection sub make_conn(string url, *string mech, *string user, *string pass, *string cert, *string key) {
+    hash<AmqpConnectionOptions> opts(<AmqpConnectionOptions>{\"url\": url});
+    if (exists mech || exists user || exists pass) {
+        hash<AmqpSaslOptions> sasl();
+        if (exists mech) { sasl.mechanism = mech; }
+        if (exists user) { sasl.username = user; }
+        if (exists pass) { sasl.password = pass; }
+        opts.sasl = sasl;
+    }
+    if (exists cert || exists key) {
+        hash<AmqpSslOptions> ssl();
+        if (exists cert) { ssl.client_cert = cert; }
+        if (exists key) { ssl.client_key = key; }
+        opts.ssl = ssl;
+    }
+    return new AmqpConnection(opts);
+}
+
+string sub inspect_lent(AmqpConnection c) {
+    return c.className();
+}
+";
+    }
+
+    constructor() : Test("AmqpSaslSandboxTest", "1.0", \ARGV) {
+        addTestCase("sandboxed callers cannot configure GSSAPI or EXTERNAL without client cert", \sandboxRefusedTest());
+        addTestCase("sandboxed callers can configure EXTERNAL with client cert+key and explicit mechs",
+            \sandboxAllowedTest());
+        addTestCase("host code and PO_NO_* alone without SandboxManager are unchanged", \hostAndParseOptionsOnlyTest());
+        addTestCase("host connection lent to sandbox keeps host settings", \lentConnectionTest());
+        set_return_value(main());
+    }
+
+    private Program makeProgram(string kind) {
+        int po = PO_NEW_STYLE;
+        if (kind == "po-only") {
+            po |= PO_NO_EXTERNAL_INFO | PO_NO_FILESYSTEM;
+        }
+        Program p(po);
+        p.loadModule("amqp");
+        p.parse(Source, "amqp-sasl-" + kind);
+        if (kind == "sandboxed") {
+            SandboxManager sm();
+            sm.setNetworkDefaultPolicy(True);
+            sm.setFilesystemDefaultPolicy(True);
+            p.setSandboxManager(sm);
+        }
+        return p;
+    }
+
+    sandboxRefusedTest() {
+        Program p = makeProgram("sandboxed");
+        foreach string mech in (("GSSAPI", "gssapi", "GSS-SPNEGO", "EXTERNAL", "PLAIN GSSAPI", "GS2-KRB5")) {
+            assertThrows("AMQP-OPTION-ERROR", "sasl.mechanism", \p.callFunction(),
+                ("make_conn", "amqp://127.0.0.1:5672", mech));
+        }
+        # EXTERNAL over amqp:// even with ssl cert/key is still refused (not amqps://)
+        assertThrows("AMQP-OPTION-ERROR", "sasl.mechanism", \p.callFunction(),
+            ("make_conn", "amqp://127.0.0.1:5672", "EXTERNAL", NOTHING, NOTHING, "/tmp/c.pem", "/tmp/k.pem"));
+        # EXTERNAL over amqps:// without client_key is refused
+        assertThrows("AMQP-OPTION-ERROR", "sasl.mechanism", \p.callFunction(),
+            ("make_conn", "amqps://127.0.0.1:5671", "EXTERNAL", NOTHING, NOTHING, "/tmp/c.pem"));
+    }
+
+    sandboxAllowedTest() {
+        Program p = makeProgram("sandboxed");
+        # Explicit mechanisms allowed
+        foreach string mech in (("PLAIN", "ANONYMOUS", "SCRAM-SHA-1", "SCRAM-SHA-256", "SCRAM-SHA-512",
+                "CRAM-MD5", "DIGEST-MD5", "XOAUTH2", "OAUTHBEARER")) {
+            AmqpConnection c = p.callFunction("make_conn", "amqp://127.0.0.1:5672", mech, "u", "p");
+            assertEq("AmqpConnection", c.className());
+        }
+        # EXTERNAL with caller's own client_cert and client_key over amqps:// is allowed (Mutual TLS)
+        AmqpConnection mtls = p.callFunction("make_conn", "amqps://127.0.0.1:5671", "EXTERNAL",
+            NOTHING, NOTHING, "/tmp/client.pem", "/tmp/client.key");
+        assertEq("AmqpConnection", mtls.className());
+        # Connection without a mechanism succeeds (both plain and with client cert)
+        AmqpConnection noMech = p.callFunction("make_conn", "amqp://127.0.0.1:5672", NOTHING, "u", "p");
+        assertEq("AmqpConnection", noMech.className());
+        AmqpConnection noMechMtls = p.callFunction("make_conn", "amqps://127.0.0.1:5671", NOTHING,
+            NOTHING, NOTHING, "/tmp/client.pem", "/tmp/client.key");
+        assertEq("AmqpConnection", noMechMtls.className());
+    }
+
+    hostAndParseOptionsOnlyTest() {
+        foreach string kind in (("host", "po-only")) {
+            Program p = makeProgram(kind);
+            AmqpConnection c1 = p.callFunction("make_conn", "amqp://127.0.0.1:5672", "GSSAPI");
+            assertEq("AmqpConnection", c1.className(), sprintf("%s caller allows GSSAPI", kind));
+            AmqpConnection c2 = p.callFunction("make_conn", "amqp://127.0.0.1:5672", "EXTERNAL");
+            assertEq("AmqpConnection", c2.className(), sprintf("%s caller allows EXTERNAL", kind));
+        }
+    }
+
+    lentConnectionTest() {
+        AmqpConnection hostConn(<AmqpConnectionOptions>{
+            "url": "amqp://127.0.0.1:5672",
+            "sasl": <AmqpSaslOptions>{"mechanism": "GSSAPI"},
+        });
+        Program p = makeProgram("sandboxed");
+        assertEq("AmqpConnection", p.callFunction("inspect_lent", hostConn));
+    }
+}
