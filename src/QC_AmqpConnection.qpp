@@ -52,6 +52,11 @@ hashdecl Qore::Amqp::AmqpSslOptions {
 */
 hashdecl Qore::Amqp::AmqpSaslOptions {
     //! SASL mechanism name (e.g., "PLAIN", "ANONYMOUS", "EXTERNAL")
+    /** For code governed by a sandbox, only explicit-credential / anonymous mechanisms (\c ANONYMOUS, \c PLAIN,
+        \c SCRAM-SHA-1, \c SCRAM-SHA-256, \c SCRAM-SHA-512, \c CRAM-MD5, \c DIGEST-MD5, \c XOAUTH2, \c OAUTHBEARER)
+        are allowed, plus \c EXTERNAL when the caller provides \c ssl.client_cert and \c ssl.client_key over
+        \c amqps://; other mechanisms and non-string values raise \c AMQP-OPTION-ERROR.
+    */
     *string mechanism;
 
     //! Username for SASL PLAIN authentication
