@@ -11,15 +11,34 @@ variables:
   GITHUB_ORG: qoretechnologies
   REPO_NAME: module-amqp
 
-.platform-test:
+tree-already-tested:
   stage: test
+  image: $CI_REGISTRY/infrastructure/qore-test-base/qore-test-base:develop
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "develop" && $MODULE_PARENT_SOURCE == "push"'
+    - when: never
   script:
-    - CI_PIPELINE_SOURCE="$MODULE_PARENT_SOURCE" python3 test/docker_test/platform-ci.py
+    - test/docker_test/tree-already-tested.sh
+  artifacts:
+    reports:
+      dotenv: tree-tested.env
 
 test-ubuntu:
-  extends: .platform-test
+  stage: test
   image: $CI_REGISTRY/infrastructure/qore-test-base/qore-test-base:develop
+  needs:
+    - job: tree-already-tested
+      optional: true
+  script:
+    - . test/docker_test/tree-tested-skip.sh
+    - test/docker_test/test-ubuntu.sh
 
 test-alpine:
-  extends: .platform-test
+  stage: test
   image: $CI_REGISTRY/infrastructure/qore-test-base/qore-test-base:develop-alpine
+  needs:
+    - job: tree-already-tested
+      optional: true
+  script:
+    - . test/docker_test/tree-tested-skip.sh
+    - test/docker_test/test-alpine.sh
