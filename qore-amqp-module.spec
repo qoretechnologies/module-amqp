@@ -11,7 +11,7 @@
 %bcond_without tests
 %bcond_without docs
 Name: qore-amqp-module
-Version: 1.1.0
+Version: 1.3.1
 Release: 1%{?dist}
 Summary: AMQP messaging and data providers for Qore
 License: MIT
