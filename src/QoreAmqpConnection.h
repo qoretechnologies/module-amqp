@@ -195,6 +195,11 @@ public:
     //! Debug builds: waits until the given number of work items have been scheduled since the event thread was held
     DLLLOCAL void debugWaitPendingWork(int64 count, ExceptionSink* xsink);
 
+    //! Debug builds: returns the number of deliveries that are kept until the caller settles them
+    /** The larger one of the numbers of pending_deliveries_ and pending_tags_, read on the event thread
+    */
+    DLLLOCAL int64 debugCountPendingDeliveries(ExceptionSink* xsink);
+
     //! Debug builds: releases the Proton event thread held by debugHoldEventThread()
     DLLLOCAL void debugReleaseEventThread();
 
@@ -673,8 +678,12 @@ private:
     std::map<std::string, std::queue<ReceivedMessage>> received_messages_;
 
     // Delivery tracking for accept/reject/release/modify
+    //! set in the number of the tag of a delivery that was settled when it arrived; see makeDeliveryTag()
+    static constexpr uint64_t SettledTagFlag = 1ULL << 63;
     //! the number of tags made; never reset, so that a tag from before a reconnection matches no later delivery
-    uint64_t delivery_tag_count_ = 0;
+    /** Written by the event thread only
+    */
+    std::atomic<uint64_t> delivery_tag_count_{0};
     //! the deliveries to settle by tag key; event thread only
     std::map<std::string, proton::delivery> pending_deliveries_;
     //! the tag keys of the deliveries to settle, protected by delivery_mutex_
@@ -795,8 +804,14 @@ private:
     //! Returns a tag for a received delivery that no other delivery of this object gets; event thread only
     /** The peer's tag is unique only among the unsettled deliveries of one link in one session: two receivers, or
         the sessions before and after a connection loss, can have the same tag for different messages.
+
+        @param d the delivery
+        @param unsettled if the caller settles the delivery; the tag says so, as nothing is stored for the others
     */
-    DLLLOCAL proton::binary makeDeliveryTag(const proton::delivery& d);
+    DLLLOCAL proton::binary makeDeliveryTag(const proton::delivery& d, bool unsettled);
+
+    //! Returns true if the tag is one of this object for a delivery that was settled when it arrived
+    DLLLOCAL bool isSettledTag(const BinaryNode* tag) const;
 
     //! Returns true if the receiver settles its deliveries itself when they arrive
     DLLLOCAL bool isAutoAccept(const std::string& receiver_name);

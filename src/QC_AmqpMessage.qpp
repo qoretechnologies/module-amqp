@@ -252,7 +252,8 @@ int AmqpMessage::getDeliveryCount() [flags=CONSTANT] {
     The value is opaque: it is unique for every delivery received with one @ref Qore::Amqp::AmqpConnection
     "AmqpConnection" object and is not the same as the tag that the broker sent. A message that was received before
     a connection loss cannot be settled after the reconnection: its tag is not found, and the broker delivers the
-    message again.
+    message again. A message that was settled when it arrived (received with the \c auto_accept option or sent settled
+    by the broker) needs no settlement: the methods that settle a message do nothing with its tag.
 
     For messages created locally (not received), this returns NOTHING.
 

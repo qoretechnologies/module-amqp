@@ -14,6 +14,8 @@
     - after an automatic reconnection, @ref Qore::Amqp::AmqpConnection::receive() "AmqpConnection::receive()" returns
       no unsettled messages of the lost connection, which the broker delivers again; messages that were already
       settled when they arrived (such as with the \c auto_accept option) are still returned
+    - the module keeps nothing for a message that was already settled when it arrived; the methods that settle a
+      message do nothing for it
     - the network sandbox policy is also checked directly before every automatic reconnection attempt
 
     @section amqp_v1_3_1 amqp Module Version 1.3.1

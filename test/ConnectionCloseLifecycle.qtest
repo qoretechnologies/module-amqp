@@ -64,6 +64,8 @@ public class ConnectionCloseLifecycleTest inherits QUnit::Test {
         addTestCase("the same tag on two receivers", \testSameTagOnTwoReceivers());
         addTestCase("automatically accepted messages of a lost session", \testAcceptedMessagesOfLostSession());
         addTestCase("messages of a lost session settled by the peer", \testPeerSettledMessagesOfLostSession());
+        addTestCase("settling a message that is settled already", \testSettleSettledMessages());
+        addTestCase("nothing is kept for messages that are settled already", \testSettledMessagesNotKept());
         addTestCase("terminal closes and SASL auth refusal stop reconnect",
             \testTerminalCloseAndAuthFailureStopReconnect());
         addTestCase("second connect after lost connection does not abort", \testSecondConnectAfterLoss());
@@ -931,8 +933,9 @@ public class ConnectionCloseLifecycleTest inherits QUnit::Test {
     #! FLOW credit, TRANSFER send/receive, DISPOSITION Accepted, and forced drops.
     /** @param same_tag if True, every message has the same delivery tag, and its text has the number of its link
         @param settled if True, the messages are sent settled
+        @param count the number of messages for each receiver; the receiver must give this credit
     */
-    private hash<auto> startReconnectMessagingPeer(bool same_tag = False, bool settled = False) {
+    private hash<auto> startReconnectMessagingPeer(bool same_tag = False, bool settled = False, int count = 1) {
         Socket srv();
         srv.bindINET("127.0.0.1", "0", True, AF_INET);
         srv.listen(16);
@@ -1129,17 +1132,18 @@ public class ConnectionCloseLifecycleTest inherits QUnit::Test {
                                 if (exists handle && delivered_receivers.hasKey(string(handle))
                                         && !delivered_receivers{string(handle)}) {
                                     delivered_receivers{string(handle)} = True;
-                                    int did = next_delivery_id++;
                                     string tstr = same_tag ? "same" : sprintf("c%d-h%d", my_conn, handle);
                                     binary dtag = <a0> + u8(tstr.size()) + binary(tstr);
-                                    binary tf = encodeUint(handle) + encodeUint(did) + dtag + <43>
-                                        + (settled ? <41> : <42>);
-                                    binary transfer = <005314c0> + u8(tf.size() + 1) + <05> + tf;
                                     string mstr = same_tag
                                         ? sprintf("m%d.%d", my_conn, delivered_receivers.size())
                                         : sprintf("m%d.1", my_conn);
                                     binary payload = <005377a1> + u8(mstr.size()) + binary(mstr);
-                                    c.send(makeAmqpFrame(transfer + payload));
+                                    for (int n = 0; n < count; ++n) {
+                                        binary tf = encodeUint(handle) + encodeUint(next_delivery_id++) + dtag + <43>
+                                            + (settled ? <41> : <42>);
+                                        binary transfer = <005314c0> + u8(tf.size() + 1) + <05> + tf;
+                                        c.send(makeAmqpFrame(transfer + payload));
+                                    }
                                 }
                             } else if (desc == 0x14) {
                                 # TRANSFER from client sender: extract handle, delivery-id, reply Accepted
@@ -1332,8 +1336,97 @@ public class ConnectionCloseLifecycleTest inherits QUnit::Test {
         waitMessages(conn, 2);
         *AmqpMessage m = conn.receive(rname, 5s);
         assertEq("m1.1", m ? m.getBody() : NOTHING, label);
+        # it needs no settlement, also not after the reconnection
+        conn.accept(m.getDeliveryTag());
         m = conn.receive(rname, 5s);
         assertEq("m2.1", m ? m.getBody() : NOTHING, "message of the new session");
+    }
+
+    testSettleSettledMessages() {
+        # settled by the receiver when it arrived
+        {
+            hash<auto> peer = startReconnectMessagingPeer(True);
+            on_exit peer.stop();
+            AmqpConnection conn = connectReconnecting(peer);
+            on_exit conn.close();
+            string r1 = conn.createReceiver("q1", <AmqpReceiveOptions>{"auto_accept": True});
+            assertEq({"conn": 1, "delivery": 0, "state": 0x24}, peer.getOutcome(), "accepted when it arrived");
+            checkSettledMessage(conn, r1);
+
+            # the next outcome that the peer gets is the one of the message of another receiver
+            string r2 = conn.createReceiver("q2");
+            *AmqpMessage m = conn.receive(r2, 15s);
+            assertEq("m1.2", m ? m.getBody() : NOTHING);
+            conn.reject(m.getDeliveryTag());
+            assertEq({"conn": 1, "delivery": 1, "state": 0x25}, peer.getOutcome(), "no other outcome was sent");
+            assertThrows("AMQP-DELIVERY-ERROR", "not found", \conn.accept(), m.getDeliveryTag());
+        }
+        # sent settled by the peer
+        {
+            hash<auto> peer = startReconnectMessagingPeer(True, True);
+            on_exit peer.stop();
+            AmqpConnection conn = connectReconnecting(peer);
+            on_exit conn.close();
+            checkSettledMessage(conn, conn.createReceiver("q1"));
+            # everything that was scheduled is sent before the connection is closed
+            conn.close();
+            peer.stop();
+            assertEq(0, peer.countOutcomes(), "no outcome was sent");
+        }
+    }
+
+    #! receives a message that is settled already, and settles it again in every way; other tags are still refused
+    private checkSettledMessage(AmqpConnection conn, string rname) {
+        *AmqpMessage m = conn.receive(rname, 15s);
+        assertEq("m1.1", m ? m.getBody() : NOTHING);
+        binary tag = m.getDeliveryTag();
+        conn.accept(tag);
+        conn.accept(tag);
+        conn.reject(tag);
+        conn.release(tag);
+        conn.modify(tag, True, False, {"x-opt-reason": "test"});
+
+        # the first message has the number 1, which is at the end of the tag
+        foreach binary other in (tag.substr(0, tag.size() - 1) + <02>, tag.substr(0, tag.size() - 1) + <00>,
+                tag.substr(tag.size() - 7), binary()) {
+            assertThrows("AMQP-DELIVERY-ERROR", "not found", \conn.accept(), other, sprintf("%y", other));
+            assertThrows("AMQP-DELIVERY-ERROR", "not found", \conn.modify(), (other, True, False),
+                sprintf("%y", other));
+        }
+    }
+
+    # a receiver can run for a long time: nothing may stay for a message that nobody has to settle
+    testSettledMessagesNotKept() {
+        const int Count = 300;
+        foreach bool settled in (False, True) {
+            hash<auto> peer = startReconnectMessagingPeer(True, settled, Count);
+            on_exit peer.stop();
+            AmqpConnection conn = connectReconnecting(peer);
+            on_exit conn.close();
+            if (!conn.hasCallableMethod("debugCountPendingDeliveries")) {
+                testSkip("debugCountPendingDeliveries requires a debug build of the module");
+            }
+            string label = settled ? "settled by the peer" : "automatically accepted";
+            string r1 = conn.createReceiver("q1", <AmqpReceiveOptions>{"credit": Count, "auto_accept": !settled});
+            waitMessages(conn, Count);
+            assertEq(0, call_object_method(conn, "debugCountPendingDeliveries"), label);
+            for (int i = 0; i < Count; ++i) {
+                if (!conn.receive(r1, 15s)) {
+                    fail(sprintf("%s: message %d of %d is missing", label, i + 1, Count));
+                }
+            }
+            if (settled) {
+                continue;
+            }
+            # those of another receiver are kept until they are settled
+            string r2 = conn.createReceiver("q2", <AmqpReceiveOptions>{"credit": Count});
+            waitMessages(conn, 2 * Count);
+            assertEq(Count, call_object_method(conn, "debugCountPendingDeliveries"), "to settle");
+            for (int i = 0; i < Count; ++i) {
+                conn.accept(conn.receive(r2, 15s).getDeliveryTag());
+            }
+            assertEq(0, call_object_method(conn, "debugCountPendingDeliveries"), "all settled");
+        }
     }
 
     testReconnectPreservesLinkNamesAndContainerId() {
