@@ -97,8 +97,12 @@ class ConnectionAddressesTest inherits QUnit::Test {
             "err": "none", "waiter_err": "AMQP-CONNECTION-ERROR", "woke_before_lookup": True,
             "connected_after_wake": False, "saw_error_event": True,
         }, NOTHING, "", "AMQP_TEST_RECONNECT_DELAY_MS=1500");
-        check("moved", Change, {"reconnected": True, "hits1": 1, "hits3": 1, "name": True}, 2);
+        check("moved", Change, {"reconnected": True, "hits1": 1, "hits3": 1, "name": True}, 3);
         check("policy-changed", "same.test=127.0.0.1", {"ended": True, "denied": 1, "hits": 1}, 2);
+        # the policy and the addresses are checked again after the delay
+        check("policy-changed-in-delay", "same.test=127.0.0.1", {"ended": True, "denied": 1, "hits": 1});
+        check("moved-in-delay", "later.test=127.0.0.1|127.0.0.1|127.0.0.3",
+            {"ended": True, "denied": 1, "hits1": 1, "hits3": 0}, 3);
         check("policy-changed-lookup-fails", "fails.test=127.0.0.1|-",
             {"ended": True, "lookup_err": 1, "connected": False, "send_err": "AMQP-CONNECTION-ERROR", "hits": 1}, 2);
         check("lookup-fails", "fails.test=127.0.0.1|-",
@@ -107,12 +111,13 @@ class ConnectionAddressesTest inherits QUnit::Test {
 
     testSeveral() {
         check("last", Three, {"err": "none", "hits": 1, "errors": 2, "errors_after": 1, "hits_after": 1}, 1);
+        # each reconnection attempt makes two lookups: before and after its delay
         check("last-reconnect", Three, {"err": "none", "hits": 1, "errors": 2, "reconnected": True, "hits_after": 2},
-            6);
-        check("first-reconnect", Three, {"err": "none", "reconnected": True, "hits": 2}, 2);
+            9);
+        check("first-reconnect", Three, {"err": "none", "reconnected": True, "hits": 2}, 3);
         check("none", Three, {"ended": True, "errors": 5});
-        check("order", "order.test=127.0.0.2|127.0.0.1,127.0.0.2|127.0.0.2,127.0.0.1",
-            {"err": "none", "reconnected": True, "hits": 2}, 4);
+        check("order", "order.test=127.0.0.2|127.0.0.1,127.0.0.2|127.0.0.1,127.0.0.2|127.0.0.2,127.0.0.1",
+            {"err": "none", "reconnected": True, "hits": 2}, 7);
         check("no-delay", Three, {"err": "none", "reconnected": True, "hits": 2});
         check("login-refused", "pair.test=127.0.0.1,127.0.0.2",
             {"err": "AMQP-CONNECTION-ERROR", "refused": True, "hits": 1, "in_time": True}, 1);

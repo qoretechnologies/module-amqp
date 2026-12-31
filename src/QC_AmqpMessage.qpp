@@ -246,8 +246,14 @@ int AmqpMessage::getDeliveryCount() [flags=CONSTANT] {
 }
 
 //! Returns the delivery tag for received messages
-/** The delivery tag is a binary identifier assigned by the broker when a message
-    is received. It is used to acknowledge, reject, or release the message.
+/** The delivery tag is a binary identifier given to a message when it is received. It is used to acknowledge,
+    reject, or release the message with the connection that received it.
+
+    The value is opaque: it is unique for every delivery received with one @ref Qore::Amqp::AmqpConnection
+    "AmqpConnection" object and is not the same as the tag that the broker sent. A message that was received before
+    a connection loss cannot be settled after the reconnection: its tag is not found, and the broker delivers the
+    message again. A message that was settled when it arrived (received with the \c auto_accept option or sent settled
+    by the broker) needs no settlement: the methods that settle a message do nothing with its tag.
 
     For messages created locally (not received), this returns NOTHING.
 

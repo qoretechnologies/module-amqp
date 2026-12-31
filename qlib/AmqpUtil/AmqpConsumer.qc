@@ -86,7 +86,7 @@ public class AmqpConsumer {
     }
 
     #! Accept a delivered message
-    /** @param delivery_tag the delivery tag
+    /** @param delivery_tag the value of @ref Qore::Amqp::AmqpMessage::getDeliveryTag() "AmqpMessage::getDeliveryTag()"
 
     */
     accept(binary delivery_tag) {
@@ -94,7 +94,7 @@ public class AmqpConsumer {
     }
 
     #! Reject a delivered message
-    /** @param delivery_tag the delivery tag
+    /** @param delivery_tag the value of @ref Qore::Amqp::AmqpMessage::getDeliveryTag() "AmqpMessage::getDeliveryTag()"
 
     */
     reject(binary delivery_tag) {
@@ -102,7 +102,7 @@ public class AmqpConsumer {
     }
 
     #! Release a delivered message for redelivery
-    /** @param delivery_tag the delivery tag
+    /** @param delivery_tag the value of @ref Qore::Amqp::AmqpMessage::getDeliveryTag() "AmqpMessage::getDeliveryTag()"
 
     */
     release(binary delivery_tag) {
@@ -110,7 +110,7 @@ public class AmqpConsumer {
     }
 
     #! Modify a delivered message
-    /** @param delivery_tag the delivery tag
+    /** @param delivery_tag the value of @ref Qore::Amqp::AmqpMessage::getDeliveryTag() "AmqpMessage::getDeliveryTag()"
         @param failed if True, the message was not processed successfully
         @param undeliverable if True, do not redeliver to this consumer
         @param annotations optional annotations to add
@@ -127,7 +127,7 @@ public class AmqpConsumer {
         \c x-rejection-reason, \c x-rejection-time). If no DLQ is configured,
         falls back to a plain reject.
 
-        @param delivery_tag the delivery tag
+        @param delivery_tag the value of @ref Qore::Amqp::AmqpMessage::getDeliveryTag() "AmqpMessage::getDeliveryTag()"
         @param msg the original message (needed for DLQ forwarding)
         @param reason optional rejection reason string
     */

@@ -45,6 +45,7 @@
 #include <cassert>
 #include <chrono>
 #include <cstring>
+#include <future>
 #include <sstream>
 #include <iomanip>
 
@@ -662,17 +663,20 @@ void QoreAmqpConnection::Handler::on_messageImpl(proton::delivery& d, proton::me
         return;
     }
 
-    // Store delivery for later disposition; the delivery itself stays on the event thread
-    std::string tag_key = deliveryTagKey(d);
-    conn_.pending_deliveries_[tag_key] = d;
-    {
+    bool unsettled = !d.settled() && !conn_.isAutoAccept(receiver_name);
+    proton::binary tag = conn_.makeDeliveryTag(d, unsettled);
+    // Store delivery for later disposition; the delivery itself stays on the event thread. Nobody has to settle a
+    // delivery that is settled already, so an entry for it would stay until the connection is lost or closed
+    if (unsettled) {
+        std::string tag_key = deliveryTagKey(tag);
+        conn_.pending_deliveries_[tag_key] = d;
         std::lock_guard<std::mutex> lock(conn_.delivery_mutex_);
         conn_.pending_tags_.insert(tag_key);
     }
 
     {
         std::lock_guard<std::mutex> lock(conn_.recv_mutex_);
-        conn_.received_messages_[receiver_name].push(ReceivedMessage{m, d.tag()});
+        conn_.received_messages_[receiver_name].push(ReceivedMessage{m, tag, unsettled});
         conn_.recv_cv_.broadcast();
     }
 }
@@ -1671,20 +1675,25 @@ void QoreAmqpConnection::connect(ExceptionSink* xsink) {
                         break;
                     }
 
-                    // Re-check live sandbox policy before every reconnect attempt
-                    std::string target_url = parsed_url_.connect_url;
-                    if (connect_sandbox_) {
-                        std::vector<std::string> next_urls;
+                    // Checks the live sandbox policy; false: refused, automatic reconnection stops
+                    std::vector<std::string> next_urls;
+                    auto check_policy = [this, &resolve_sandbox_urls, &next_urls]() -> bool {
+                        next_urls.clear();
                         std::string deny_err;
-                        if (!resolve_sandbox_urls(next_urls, deny_err)) {
-                            reconnect_denied_ = true;
-                            pushEvent("amqp-error", deny_err);
-                            std::lock_guard<std::mutex> lock(connect_mutex_);
-                            connect_error_ = deny_err;
-                            connect_cv_.broadcast();
-                            break;
+                        if (resolve_sandbox_urls(next_urls, deny_err)) {
+                            return true;
                         }
-                        target_url = next_urls[sandbox_reconnect_idx_++ % next_urls.size()];
+                        reconnect_denied_ = true;
+                        pushEvent("amqp-error", deny_err);
+                        std::lock_guard<std::mutex> lock(connect_mutex_);
+                        connect_error_ = deny_err;
+                        connect_cv_.broadcast();
+                        return false;
+                    };
+
+                    // a refusal is reported at once and not only after the delay
+                    if (connect_sandbox_ && !check_policy()) {
+                        break;
                     }
 
                     // Cancellable backoff sleep: stopAndJoinLocked() wakes reconnect_cv_ immediately
@@ -1696,6 +1705,15 @@ void QoreAmqpConnection::connect(ExceptionSink* xsink) {
                     }
                     if (closing_.load()) {
                         break;
+                    }
+
+                    // the policy and the addresses can have changed during the delay: this answer is the one used
+                    std::string target_url = parsed_url_.connect_url;
+                    if (connect_sandbox_) {
+                        if (!check_policy()) {
+                            break;
+                        }
+                        target_url = next_urls[sandbox_reconnect_idx_++ % next_urls.size()];
                     }
 
                     clearProtonStateForReconnect();
@@ -1804,6 +1822,18 @@ void QoreAmqpConnection::clearProtonStateForReconnect() {
     }
     {
         std::lock_guard<std::mutex> lock(recv_mutex_);
+        // unsettled messages of the lost session cannot be settled any more, and the peer sends them again; the
+        // others (settled by the peer or when they arrived) are not sent again and stay
+        for (auto& i : received_messages_) {
+            std::queue<ReceivedMessage> kept;
+            while (!i.second.empty()) {
+                if (!i.second.front().unsettled) {
+                    kept.push(std::move(i.second.front()));
+                }
+                i.second.pop();
+            }
+            i.second.swap(kept);
+        }
         mgmt_reply_address_.clear();
         mgmt_pending_.clear();
         mgmt_replies_.clear();
@@ -2813,6 +2843,10 @@ void QoreAmqpConnection::settle(const BinaryNode* delivery_tag, void (*dispositi
         return;
     }
 
+    if (isSettledTag(delivery_tag)) {
+        return;
+    }
+
     std::string tag_key = deliveryTagKey(delivery_tag);
     {
         std::lock_guard<std::mutex> lock(delivery_mutex_);
@@ -2860,6 +2894,10 @@ void QoreAmqpConnection::modify(const BinaryNode* delivery_tag, bool failed, boo
             return;
         }
     }
+    if (isSettledTag(delivery_tag)) {
+        return;
+    }
+
     std::string tag_key = deliveryTagKey(delivery_tag);
     {
         std::lock_guard<std::mutex> lock(delivery_mutex_);
@@ -3888,8 +3926,46 @@ std::string QoreAmqpConnection::generateLinkName(const char* prefix) {
     return std::string(prefix) + "-" + std::to_string(++link_counter_);
 }
 
-std::string QoreAmqpConnection::deliveryTagKey(const proton::delivery& d) {
+proton::binary QoreAmqpConnection::makeDeliveryTag(const proton::delivery& d, bool unsettled) {
     proton::binary tag = d.tag();
+    uint64_t n = ++delivery_tag_count_;
+    if (!unsettled) {
+        n |= SettledTagFlag;
+    }
+    for (int shift = 56; shift >= 0; shift -= 8) {
+        tag.push_back(static_cast<uint8_t>(n >> shift));
+    }
+    return tag;
+}
+
+bool QoreAmqpConnection::isSettledTag(const BinaryNode* tag) const {
+    if (!tag || tag->size() < sizeof(uint64_t)) {
+        return false;
+    }
+    const uint8_t* data = reinterpret_cast<const uint8_t*>(tag->getPtr()) + tag->size() - sizeof(uint64_t);
+    uint64_t n = 0;
+    for (size_t i = 0; i < sizeof(uint64_t); ++i) {
+        n = (n << 8) | data[i];
+    }
+    if (!(n & SettledTagFlag)) {
+        return false;
+    }
+    // a number that was not given out yet is no tag of this object
+    n &= ~SettledTagFlag;
+    return n && n <= delivery_tag_count_;
+}
+
+bool QoreAmqpConnection::isAutoAccept(const std::string& receiver_name) {
+    std::lock_guard<std::mutex> lock(registry_mutex_);
+    for (const auto& info : link_registry_) {
+        if (!info.is_sender && info.name == receiver_name) {
+            return info.auto_accept;
+        }
+    }
+    return false;
+}
+
+std::string QoreAmqpConnection::deliveryTagKey(const proton::binary& tag) {
     std::ostringstream oss;
     for (uint8_t b : tag) {
         oss << std::hex << std::setfill('0') << std::setw(2) << static_cast<int>(b);
@@ -3958,6 +4034,30 @@ void QoreAmqpConnection::debugReleaseEventThread() {
     if (debug_holding_) {
         debug_release_ = true;
         debug_cv_.notify_all();
+    }
+}
+
+int64 QoreAmqpConnection::debugCountPendingDeliveries(ExceptionSink* xsink) {
+    // the promise is shared with the work item, as the wait can end before the work runs
+    std::shared_ptr<std::promise<int64>> count = std::make_shared<std::promise<int64>>();
+    std::future<int64> result = count->get_future();
+    if (!scheduleWork([this, count]() {
+        std::lock_guard<std::mutex> lock(delivery_mutex_);
+        count->set_value(static_cast<int64>(std::max(pending_deliveries_.size(), pending_tags_.size())));
+    }, xsink)) {
+        return 0;
+    }
+    if (result.wait_for(std::chrono::seconds(DebugWaitSeconds)) != std::future_status::ready) {
+        xsink->raiseException("AMQP-DEBUG-ERROR", "the deliveries were not counted within %d seconds",
+            DebugWaitSeconds);
+        return 0;
+    }
+    try {
+        return result.get();
+    } catch (const std::future_error&) {
+        // the work was dropped with its promise
+        xsink->raiseException("AMQP-DEBUG-ERROR", "the connection was closed before the deliveries were counted");
+        return 0;
     }
 }
 

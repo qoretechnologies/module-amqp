@@ -250,7 +250,7 @@ public class AmqpClient {
     }
 
     #! Accept a delivered message
-    /** @param delivery_tag the delivery tag from the message
+    /** @param delivery_tag the value of @ref Qore::Amqp::AmqpMessage::getDeliveryTag() "AmqpMessage::getDeliveryTag()"
 
     */
     accept(binary delivery_tag) {
@@ -258,7 +258,7 @@ public class AmqpClient {
     }
 
     #! Reject a delivered message
-    /** @param delivery_tag the delivery tag from the message
+    /** @param delivery_tag the value of @ref Qore::Amqp::AmqpMessage::getDeliveryTag() "AmqpMessage::getDeliveryTag()"
 
     */
     reject(binary delivery_tag) {
@@ -266,7 +266,7 @@ public class AmqpClient {
     }
 
     #! Release a delivered message for redelivery
-    /** @param delivery_tag the delivery tag from the message
+    /** @param delivery_tag the value of @ref Qore::Amqp::AmqpMessage::getDeliveryTag() "AmqpMessage::getDeliveryTag()"
 
     */
     release(binary delivery_tag) {
@@ -286,7 +286,7 @@ public class AmqpClient {
     }
 
     #! Modify a delivered message
-    /** @param delivery_tag the delivery tag
+    /** @param delivery_tag the value of @ref Qore::Amqp::AmqpMessage::getDeliveryTag() "AmqpMessage::getDeliveryTag()"
         @param failed if True, the message was not processed successfully
         @param undeliverable if True, do not redeliver to this consumer
         @param annotations optional annotations to add
