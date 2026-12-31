@@ -4,6 +4,18 @@
 
     @tableofcontents
 
+    @section amqp_v1_4 amqp Module Version 1.4
+    - @ref Qore::Amqp::AmqpMessage::getDeliveryTag() "AmqpMessage::getDeliveryTag()" returns a value that is unique
+      for every delivery received with one @ref Qore::Amqp::AmqpConnection "AmqpConnection" object; it is meant for
+      @ref Qore::Amqp::AmqpConnection::accept() "accept()", @ref Qore::Amqp::AmqpConnection::reject() "reject()",
+      @ref Qore::Amqp::AmqpConnection::release() "release()", and
+      @ref Qore::Amqp::AmqpConnection::modify() "modify()" of the same object and is not the broker's own tag, so
+      that these methods settle exactly the given message with several receivers and after a reconnection
+    - after an automatic reconnection, @ref Qore::Amqp::AmqpConnection::receive() "AmqpConnection::receive()" returns
+      no unsettled messages of the lost connection, which the broker delivers again; messages that were already
+      settled when they arrived (such as with the \c auto_accept option) are still returned
+    - the network sandbox policy is also checked directly before every automatic reconnection attempt
+
     @section amqp_v1_3_1 amqp Module Version 1.3.1
     - the module reports its version
 

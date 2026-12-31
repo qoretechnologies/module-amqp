@@ -506,7 +506,8 @@ if (msg) {
 }
 
 //! Accepts a delivered message (removes it from the queue)
-/** @param delivery_tag the delivery tag from the received message
+/** @param delivery_tag the value of @ref Qore::Amqp::AmqpMessage::getDeliveryTag() "AmqpMessage::getDeliveryTag()"
+    of a message received with this connection object
 
     @throw AMQP-CONNECTION-ERROR if the connection is not open
     @throw AMQP-DELIVERY-ERROR if the delivery tag is not found
@@ -522,7 +523,8 @@ nothing AmqpConnection::accept(binary delivery_tag) [flags=NAMED_ARGS] {
 }
 
 //! Rejects a delivered message (moves to DLQ or discards)
-/** @param delivery_tag the delivery tag from the received message
+/** @param delivery_tag the value of @ref Qore::Amqp::AmqpMessage::getDeliveryTag() "AmqpMessage::getDeliveryTag()"
+    of a message received with this connection object
 
     @throw AMQP-CONNECTION-ERROR if the connection is not open
     @throw AMQP-DELIVERY-ERROR if the delivery tag is not found
@@ -538,7 +540,8 @@ nothing AmqpConnection::reject(binary delivery_tag) [flags=NAMED_ARGS] {
 }
 
 //! Releases a delivered message (makes it available for redelivery)
-/** @param delivery_tag the delivery tag from the received message
+/** @param delivery_tag the value of @ref Qore::Amqp::AmqpMessage::getDeliveryTag() "AmqpMessage::getDeliveryTag()"
+    of a message received with this connection object
 
     @throw AMQP-CONNECTION-ERROR if the connection is not open
     @throw AMQP-DELIVERY-ERROR if the delivery tag is not found
@@ -554,7 +557,8 @@ nothing AmqpConnection::release(binary delivery_tag) [flags=NAMED_ARGS] {
 }
 
 //! Settles a delivered message with the AMQP \c modified outcome, which returns it to the broker
-/** @param delivery_tag the delivery tag from the received message
+/** @param delivery_tag the value of @ref Qore::Amqp::AmqpMessage::getDeliveryTag() "AmqpMessage::getDeliveryTag()"
+    of a message received with this connection object
     @param failed if True, the delivery attempt failed: the broker increments the delivery count of the message
     @param undeliverable if True, the message must not be delivered again to this consumer
     @param annotations message annotations that the broker combines with the annotations of the message (keys are

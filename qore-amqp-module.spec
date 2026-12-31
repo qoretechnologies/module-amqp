@@ -11,7 +11,7 @@
 %bcond_without tests
 %bcond_without docs
 Name: qore-amqp-module
-Version: 1.3.1
+Version: 1.4.0
 Release: 1%{?dist}
 Summary: AMQP messaging and data providers for Qore
 License: MIT
@@ -118,6 +118,8 @@ python3 -B -W error test/test_docs.py build -v
 %doc %{_docdir}/%{name}-doc/
 %endif
 %changelog
+* Thu Dec 31 2026 David Nichols <david@qore.org> - 1.4.0-1
+- Update to module version 1.4.0 with delivery tags that are unique for a connection object.
 * Wed Dec 23 2026 David Nichols <david@qore.org> - 1.1.0-1
 - Update to module version 1.1.0 with URL validation, connection lifecycle fixes, and multi-address reconnect support.
 * Thu Oct 01 2026 David Nichols <david@qore.org> - 1.0.0-1

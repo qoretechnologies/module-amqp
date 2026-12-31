@@ -663,7 +663,9 @@ void QoreAmqpConnection::Handler::on_messageImpl(proton::delivery& d, proton::me
     }
 
     // Store delivery for later disposition; the delivery itself stays on the event thread
-    std::string tag_key = deliveryTagKey(d);
+    proton::binary tag = conn_.makeDeliveryTag(d);
+    std::string tag_key = deliveryTagKey(tag);
+    bool unsettled = !d.settled() && !conn_.isAutoAccept(receiver_name);
     conn_.pending_deliveries_[tag_key] = d;
     {
         std::lock_guard<std::mutex> lock(conn_.delivery_mutex_);
@@ -672,7 +674,7 @@ void QoreAmqpConnection::Handler::on_messageImpl(proton::delivery& d, proton::me
 
     {
         std::lock_guard<std::mutex> lock(conn_.recv_mutex_);
-        conn_.received_messages_[receiver_name].push(ReceivedMessage{m, d.tag()});
+        conn_.received_messages_[receiver_name].push(ReceivedMessage{m, tag, unsettled});
         conn_.recv_cv_.broadcast();
     }
 }
@@ -1818,6 +1820,18 @@ void QoreAmqpConnection::clearProtonStateForReconnect() {
     }
     {
         std::lock_guard<std::mutex> lock(recv_mutex_);
+        // unsettled messages of the lost session cannot be settled any more, and the peer sends them again; the
+        // others (settled by the peer or when they arrived) are not sent again and stay
+        for (auto& i : received_messages_) {
+            std::queue<ReceivedMessage> kept;
+            while (!i.second.empty()) {
+                if (!i.second.front().unsettled) {
+                    kept.push(std::move(i.second.front()));
+                }
+                i.second.pop();
+            }
+            i.second.swap(kept);
+        }
         mgmt_reply_address_.clear();
         mgmt_pending_.clear();
         mgmt_replies_.clear();
@@ -3902,8 +3916,26 @@ std::string QoreAmqpConnection::generateLinkName(const char* prefix) {
     return std::string(prefix) + "-" + std::to_string(++link_counter_);
 }
 
-std::string QoreAmqpConnection::deliveryTagKey(const proton::delivery& d) {
+proton::binary QoreAmqpConnection::makeDeliveryTag(const proton::delivery& d) {
     proton::binary tag = d.tag();
+    uint64_t n = ++delivery_tag_count_;
+    for (int shift = 56; shift >= 0; shift -= 8) {
+        tag.push_back(static_cast<uint8_t>(n >> shift));
+    }
+    return tag;
+}
+
+bool QoreAmqpConnection::isAutoAccept(const std::string& receiver_name) {
+    std::lock_guard<std::mutex> lock(registry_mutex_);
+    for (const auto& info : link_registry_) {
+        if (!info.is_sender && info.name == receiver_name) {
+            return info.auto_accept;
+        }
+    }
+    return false;
+}
+
+std::string QoreAmqpConnection::deliveryTagKey(const proton::binary& tag) {
     std::ostringstream oss;
     for (uint8_t b : tag) {
         oss << std::hex << std::setfill('0') << std::setw(2) << static_cast<int>(b);
