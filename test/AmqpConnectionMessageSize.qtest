@@ -329,11 +329,40 @@ public class AmqpConnectionMessageSizeTest inherits QUnit::Test {
         });
     }
 
+    #! Returns the number of bytes that the encoding adds to a string body of at most 255 bytes
+    /** It depends on the version of Qpid Proton (older versions also write an empty header section), so it is taken
+        from the size that the module reports for a message far over the limit
+    */
+    private int getEncodingOverhead() {
+        string probe = strmul("p", 200);
+        hash<auto> peer = startMockAmqpPeer((probe,));
+        on_exit peer.stop();
+
+        AmqpDataProviderConnection conn("amqp-probe", "test", sprintf("amqp://127.0.0.1:%d", peer.port), {}, {
+            "max_message_size": Limit,
+        });
+        AmqpClient client = conn.get(True);
+        on_exit client.close();
+
+        *string desc;
+        try {
+            client.receive("test-q", 5s);
+        } catch (hash<ExceptionInfo> ex) {
+            assertEq("AMQP-MESSAGE-TOO-LARGE", ex.err);
+            desc = ex.desc;
+        }
+        *string size = (desc =~ x/received AMQP message of ([0-9]+) bytes/)[0];
+        assertTrue(exists size, "the refusal names the size of the message");
+        int overhead = size.toInt() - probe.size();
+        assertTrue(overhead > 0 && overhead < Limit, sprintf("encoding overhead: %d bytes", overhead));
+        return overhead;
+    }
+
     connectionBoundaryTest() {
-        # Proton encodes the AMQP message with a 13-byte header+value overhead for strings <= 255 bytes.
-        # Limit = 128 => 115-byte string encodes to exactly 128 bytes; 116-byte string encodes to 129 bytes (1 byte over).
-        string at_limit = strmul("a", Limit - 13);
-        string over_limit = strmul("b", Limit - 12);
+        # one message of exactly the limit, one that is a single byte larger
+        int overhead = getEncodingOverhead();
+        string at_limit = strmul("a", Limit - overhead);
+        string over_limit = strmul("b", Limit - overhead + 1);
         string recovered = "recovered";
 
         hash<auto> peer = startMockAmqpPeer((at_limit, over_limit, recovered));
@@ -404,8 +433,9 @@ public class AmqpConnectionMessageSizeTest inherits QUnit::Test {
     eventProviderImmediateContinueTest() {
         # S2: AmqpEventDataProvider::receiveLoop() must continue immediately after AMQP-MESSAGE-TOO-LARGE
         # without sleeping ReceiveErrorDelayMs (1000ms).
-        string at_limit = strmul("a", Limit - 13);
-        string over_limit = strmul("b", Limit - 12);
+        int overhead = getEncodingOverhead();
+        string at_limit = strmul("a", Limit - overhead);
+        string over_limit = strmul("b", Limit - overhead + 1);
         string recovered = "immediate-next";
 
         hash<auto> peer = startMockAmqpPeer((at_limit, over_limit, recovered));
