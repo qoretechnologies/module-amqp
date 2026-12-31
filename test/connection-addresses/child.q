@@ -338,6 +338,45 @@ hash<auto> sub run_case(string name) {
             p1.stop();
             return rv;
         }
+        # the address is forbidden while the connection waits for its next attempt: no further connection is opened
+        case "policy-changed-in-delay": {
+            Peer p1("127.0.0.1");
+            SandboxManager sm = policy();
+            hash<auto> r = try_connect(sm, sprintf("amqp://same.test:%d", p1.port),
+                Reconnect + {"reconnect_delay_ms": 1000});
+            p1.drop();
+            # the second lookup belongs to the check before the delay
+            date end = now_us() + 15s;
+            while (now_us() < end
+                    && (select ReadOnlyFile::readTextFile(ENV.AMQP_TEST_LOOKUPS).split("\n"), $1 != "").size() < 2) {
+                usleep(1ms);
+            }
+            sm.addNetworkDeniedIPRange("127.0.0.1/32");
+            bool ended = wait_for(r.c, \ev, bool sub (list<auto> e) {
+                return has(e, "amqp-error", "NETWORK-ACCESS-DENIED") || has(e, "amqp-reconnected");
+            });
+            hash<auto> rv = {"ended": ended, "denied": count(ev, "amqp-error", "NETWORK-ACCESS-DENIED")};
+            delete r.c;
+            rv.hits = p1.hits();
+            p1.stop();
+            return rv;
+        }
+        # the name has a forbidden address only at the lookup after the delay
+        case "moved-in-delay": {
+            Peer p1("127.0.0.1");
+            Peer p3("127.0.0.3", p1.port);
+            hash<auto> r = try_connect(policy("127.0.0.3/32"), sprintf("amqp://later.test:%d", p1.port), Reconnect);
+            p1.drop();
+            bool ended = wait_for(r.c, \ev, bool sub (list<auto> e) {
+                return has(e, "amqp-error", "NETWORK-ACCESS-DENIED") || has(e, "amqp-reconnected");
+            });
+            hash<auto> rv = {"ended": ended, "denied": count(ev, "amqp-error", "NETWORK-ACCESS-DENIED")};
+            delete r.c;
+            rv += {"hits1": p1.hits(), "hits3": p3.hits()};
+            p1.stop();
+            p3.stop();
+            return rv;
+        }
         # the lookup fails after the connection was lost: automatic reconnection stops cleanly
         # and subsequent send() raises AMQP-CONNECTION-ERROR (never reconnects to a stale address)
         case "policy-changed-lookup-fails":

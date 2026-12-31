@@ -62,13 +62,12 @@
     connection fails closed with \c NETWORK-ACCESS-DENIED.
 
     When \c reconnect is \c True under a governing network policy, the live
-    sandbox policy is re-checked before every automatic reconnect attempt and
-    one validated address is supplied per attempt (rotating across all
-    validated addresses).  Because Proton receives one address per attempt,
-    \c max_reconnect_attempts counts address attempts rather than full
-    address-list rounds, and up to the configured reconnect delay
-    (\c reconnect_delay_ms with backoff) may elapse between the policy check
-    and the reconnect dial.  If the re-check denies access or hostname
+    sandbox policy is re-checked before the delay of every automatic reconnect
+    attempt (\c reconnect_delay_ms with backoff) and again directly before the
+    attempt, and one address validated by the last check is supplied per
+    attempt (rotating across all validated addresses).  Because Proton receives
+    one address per attempt, \c max_reconnect_attempts counts address attempts
+    rather than full address-list rounds.  If a re-check denies access or hostname
     resolution fails during an automatic reconnect, automatic reconnection
     stops, the connection remains disconnected, and subsequent operations such
     as @ref Qore::Amqp::AmqpConnection::send() "send()" and

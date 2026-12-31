@@ -1671,20 +1671,25 @@ void QoreAmqpConnection::connect(ExceptionSink* xsink) {
                         break;
                     }
 
-                    // Re-check live sandbox policy before every reconnect attempt
-                    std::string target_url = parsed_url_.connect_url;
-                    if (connect_sandbox_) {
-                        std::vector<std::string> next_urls;
+                    // Checks the live sandbox policy; false: refused, automatic reconnection stops
+                    std::vector<std::string> next_urls;
+                    auto check_policy = [this, &resolve_sandbox_urls, &next_urls]() -> bool {
+                        next_urls.clear();
                         std::string deny_err;
-                        if (!resolve_sandbox_urls(next_urls, deny_err)) {
-                            reconnect_denied_ = true;
-                            pushEvent("amqp-error", deny_err);
-                            std::lock_guard<std::mutex> lock(connect_mutex_);
-                            connect_error_ = deny_err;
-                            connect_cv_.broadcast();
-                            break;
+                        if (resolve_sandbox_urls(next_urls, deny_err)) {
+                            return true;
                         }
-                        target_url = next_urls[sandbox_reconnect_idx_++ % next_urls.size()];
+                        reconnect_denied_ = true;
+                        pushEvent("amqp-error", deny_err);
+                        std::lock_guard<std::mutex> lock(connect_mutex_);
+                        connect_error_ = deny_err;
+                        connect_cv_.broadcast();
+                        return false;
+                    };
+
+                    // a refusal is reported at once and not only after the delay
+                    if (connect_sandbox_ && !check_policy()) {
+                        break;
                     }
 
                     // Cancellable backoff sleep: stopAndJoinLocked() wakes reconnect_cv_ immediately
@@ -1696,6 +1701,15 @@ void QoreAmqpConnection::connect(ExceptionSink* xsink) {
                     }
                     if (closing_.load()) {
                         break;
+                    }
+
+                    // the policy and the addresses can have changed during the delay: this answer is the one used
+                    std::string target_url = parsed_url_.connect_url;
+                    if (connect_sandbox_) {
+                        if (!check_policy()) {
+                            break;
+                        }
+                        target_url = next_urls[sandbox_reconnect_idx_++ % next_urls.size()];
                     }
 
                     clearProtonStateForReconnect();
