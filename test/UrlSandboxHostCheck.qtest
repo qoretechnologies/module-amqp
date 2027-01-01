@@ -874,11 +874,23 @@ AmqpConnection sub connectWithReconnect(string url, int max_attempts, *hash<Amqp
             # Deny 127.0.0.1/32 live, then drop the socket
             sm.addNetworkDeniedIPRange("127.0.0.1/32");
             srv.drop();
+            # poll for the refusal event itself: isConnected() goes false before the reconnect loop
+            # checks the policy and pushes NETWORK-ACCESS-DENIED, so waiting on the event is deterministic
+            list<auto> evs = conn.getConnectionEvents();
+            code denied = bool sub () {
+                return exists (select evs, $1.event == "amqp-error" && $1.error =~ /NETWORK-ACCESS-DENIED/)[0];
+            };
+            date deadline = now_us() + 60s;
+            while (!denied() && now_us() < deadline) {
+                usleep(20ms);
+                evs += conn.getConnectionEvents();
+            }
+            # give a second attempt or a second denial event, which must not come, time to arrive
             usleep(300ms);
+            evs += conn.getConnectionEvents();
 
             assertFalse(conn.isConnected(), "connection remains disconnected after policy denial on reconnect");
             assertEq(1, srv.getHits(), "NO reconnect packet reached server after policy denial");
-            list<auto> evs = conn.getConnectionEvents();
             list<auto> deny_evs = select evs, ($1.event == "amqp-error" && $1.error =~ /NETWORK-ACCESS-DENIED/);
             assertEq(1, deny_evs.size(), "exact single NETWORK-ACCESS-DENIED event recorded on denied reconnect");
             try { conn.close(); } catch () {}
@@ -981,9 +993,23 @@ AmqpConnection sub connectWithReconnect(string url, int max_attempts, *hash<Amqp
             # Now deny 127.0.0.1/32 and drop: TLS reconnect MUST be blocked
             sm.addNetworkDeniedIPRange("127.0.0.1/32");
             srv.drop();
+            # poll for the refusal event itself, as in case 1 (isConnected() falls before the policy check)
+            list<auto> tls_evs = conn.getConnectionEvents();
+            code tls_denied = bool sub () {
+                return exists (select tls_evs, $1.event == "amqp-error" && $1.error =~ /NETWORK-ACCESS-DENIED/)[0];
+            };
+            deadline = now_us() + 60s;
+            while (!tls_denied() && now_us() < deadline) {
+                usleep(20ms);
+                tls_evs += conn.getConnectionEvents();
+            }
+            # give a second attempt or a second denial event, which must not come, time to arrive
             usleep(300ms);
+            tls_evs += conn.getConnectionEvents();
             assertEq(2, srv.getHits(), "sandboxed TLS reconnect blocked after policy denial");
             assertFalse(conn.isConnected());
+            list<auto> tls_deny_evs = select tls_evs, ($1.event == "amqp-error" && $1.error =~ /NETWORK-ACCESS-DENIED/);
+            assertEq(1, tls_deny_evs.size(), "exact single NETWORK-ACCESS-DENIED event recorded on denied TLS reconnect");
             try { conn.close(); } catch () {}
         }
     }
