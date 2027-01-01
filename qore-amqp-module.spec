@@ -11,7 +11,7 @@
 %bcond_without tests
 %bcond_without docs
 Name: qore-amqp-module
-Version: 1.4.0
+Version: 1.4.1
 Release: 1%{?dist}
 Summary: AMQP messaging and data providers for Qore
 License: MIT
@@ -118,6 +118,8 @@ python3 -B -W error test/test_docs.py build -v
 %doc %{_docdir}/%{name}-doc/
 %endif
 %changelog
+* Fri Jan 01 2027 David Nichols <david@qore.org> - 1.4.1-1
+- Update to module version 1.4.1: an IPv6 address with a zone ID is refused as the host of an AMQP URL.
 * Thu Dec 31 2026 David Nichols <david@qore.org> - 1.4.0-1
 - Update to module version 1.4.0 with delivery tags that are unique for a connection object.
 * Wed Dec 23 2026 David Nichols <david@qore.org> - 1.1.0-1

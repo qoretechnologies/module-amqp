@@ -539,15 +539,18 @@ hash<auto> sub tryConnect(string url, *hash<AmqpSslOptions> ssl) {
             assertRegex("non-ASCII byte in host", r.desc, sprintf("%s: exact non-ASCII host error", url));
         }
 
-        # IPv6 link-local zone ID rejected
+        # a zone ID is no part of the address that is connected, so it is refused as the host (also when the
+        # '%' is written as %25)
         foreach string url in (
             "amqp://[fe80::1%eth0]:5672",
             "amqp://[fe80::1%25eth0]:5672",
+            "amqp://[::1%lo0]:5672",
+            "amqp://[::1%25lo0]:5672",
         ) {
             hash<auto> r = p.callFunction("tryConnect", url);
             assertEq("ctor", r.phase, sprintf("%s: IPv6 zone ID rejected at ctor", url));
             assertEq("AMQP-CONNECTION-ERROR", r.err, sprintf("%s: AMQP-CONNECTION-ERROR", url));
-            assertRegex("malformed IPv6", r.desc, sprintf("%s: exact IPv6 error", url));
+            assertRegex("zone ID is not allowed", r.desc, sprintf("%s: exact IPv6 zone-ID error", url));
         }
     }
 

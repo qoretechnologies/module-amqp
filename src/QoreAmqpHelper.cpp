@@ -728,6 +728,12 @@ bool QoreAmqpHelper::parseUrlStrict(const std::string& url, QoreAmqpParsedUrl& o
             err = "invalid AMQP URL: empty IPv6 host literal";
             return false;
         }
+        // A zone ID is no part of the address that is connected, so it is refused. The host text is not
+        // percent-decoded, so an encoded "%25" carries a literal '%' here and is caught by the same check.
+        if (raw_host.find('%') != std::string::npos) {
+            err = "invalid AMQP URL: IPv6 zone ID is not allowed in the host literal";
+            return false;
+        }
         struct in6_addr in6;
         if (inet_pton(AF_INET6, raw_host.c_str(), &in6) != 1) {
             err = "invalid AMQP URL: malformed IPv6 address literal";
