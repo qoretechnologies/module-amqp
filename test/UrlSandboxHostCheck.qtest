@@ -474,7 +474,12 @@ hash<auto> sub tryConnect(string url, *hash<AmqpSslOptions> ssl) {
             assertEq("AMQP-CONNECTION-ERROR", r.err, sprintf("%s: AMQP-CONNECTION-ERROR", url));
             if (url =~ /\]junk:/) {
                 assertRegex("unexpected characters after IPv6|malformed IPv6", r.desc, sprintf("%s: exact IPv6 error", url));
-            } else if (url =~ /:(0|6[5-9]\d{3}|[7-9]\d{4}|\d{6,})$/) {
+            } else if (url =~ /\[127\.0\.0\.2\]/) {
+                # an IPv4 literal in brackets is a malformed IPv6 host, whatever the (valid) port
+                assertRegex("malformed IPv6", r.desc, sprintf("%s: exact malformed-IPv6 error", url));
+            } else if (url =~ /:(0|[7-9]\d{4}|\d{6,})$/) {
+                # only ports that cannot be valid: 0, 70000-99999, or 6+ digits (> 65535); a random
+                # listener port in 65000-65535 is in range and must not be taken for a range error
                 assertRegex("port out of range", r.desc, sprintf("%s: exact port-range error", url));
             }
             assertEq(0, h.A, sprintf("%s: did not hit A", url));
