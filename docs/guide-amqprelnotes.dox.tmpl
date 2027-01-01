@@ -4,6 +4,10 @@
 
     @tableofcontents
 
+    @section amqp_v1_4_1 amqp Module Version 1.4.1
+    - an IPv6 address with a zone ID, for example <tt>[fe80::1\%eth0]</tt>, is refused as the host of an AMQP URL
+      with \c AMQP-CONNECTION-ERROR
+
     @section amqp_v1_4 amqp Module Version 1.4
     - @ref Qore::Amqp::AmqpMessage::getDeliveryTag() "AmqpMessage::getDeliveryTag()" returns a value that is unique
       for every delivery received with one @ref Qore::Amqp::AmqpConnection "AmqpConnection" object; it is meant for
@@ -68,7 +72,7 @@
         Proton previously truncated): percent-encode as \c %25, or supply credentials via the \c sasl option hash
       - a missing host (\c amqp://, \c amqp://:5673, which previously fell back to \c localhost in the sandbox check):
         specify an explicit host such as \c amqp://localhost:5673
-      - IPv6 link-local zone identifiers (such as \c amqp://[fe80::1%eth0]:5672): zone identifiers are not accepted
+      - IPv6 link-local zone identifiers (such as \c amqp://[fe80::1\%eth0]:5672): zone identifiers are not accepted
       - non-ASCII host names: use the ASCII punycode (\c xn--) form instead (non-ASCII UTF-8 bytes in usernames and
         passwords continue to work)
       - control characters or spaces in the URL: percent-encode them in credentials or pass credentials via the

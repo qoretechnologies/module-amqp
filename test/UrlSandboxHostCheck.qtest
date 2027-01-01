@@ -25,6 +25,7 @@ class UrlSandboxHostCheckTest inherits QUnit::Test {
         int portB;
         int portC;
         bool has_ipv6 = False;
+        bool has_hostB = False;
 
         Mutex hit_lock();
         int hitsA = 0;
@@ -71,9 +72,21 @@ class UrlSandboxHostCheckTest inherits QUnit::Test {
         sockA2.listen(16);
         portA2 = sockA2.getSocketInfo().port;
 
-        sockB.bindINET("127.0.0.2", "0", True, AF_INET);
-        sockB.listen(16);
-        portB = sockB.getSocketInfo().port;
+        # 127.0.0.2 is a second loopback address configured by default on Linux but not on macOS;
+        # mirror the ::1 handling below. When it cannot be bound, fall back to a 127.0.0.1 port so
+        # denied-host URLs (amqp://127.0.0.2:<port>) still pass the constructor's port check and are
+        # refused by the sandbox at connect time (no case connects to or accepts on host B).
+        try {
+            sockB.bindINET("127.0.0.2", "0", True, AF_INET);
+            sockB.listen(16);
+            portB = sockB.getSocketInfo().port;
+            has_hostB = True;
+        } catch (hash<ExceptionInfo> ex) {
+            has_hostB = False;
+            sockB.bindINET("127.0.0.1", "0", True, AF_INET);
+            sockB.listen(16);
+            portB = sockB.getSocketInfo().port;
+        }
 
         try {
             sockC.bindINET("::1", "0", True, AF_INET6);
@@ -88,8 +101,10 @@ class UrlSandboxHostCheckTest inherits QUnit::Test {
         background acceptLoop(sockA, "A");
         listener_counter.inc();
         background acceptLoop(sockA2, "A2");
-        listener_counter.inc();
-        background acceptLoop(sockB, "B");
+        if (has_hostB) {
+            listener_counter.inc();
+            background acceptLoop(sockB, "B");
+        }
         if (has_ipv6) {
             listener_counter.inc();
             background acceptLoop(sockC, "C");
@@ -459,7 +474,12 @@ hash<auto> sub tryConnect(string url, *hash<AmqpSslOptions> ssl) {
             assertEq("AMQP-CONNECTION-ERROR", r.err, sprintf("%s: AMQP-CONNECTION-ERROR", url));
             if (url =~ /\]junk:/) {
                 assertRegex("unexpected characters after IPv6|malformed IPv6", r.desc, sprintf("%s: exact IPv6 error", url));
-            } else if (url =~ /:(0|6[5-9]\d{3}|[7-9]\d{4}|\d{6,})$/) {
+            } else if (url =~ /\[127\.0\.0\.2\]/) {
+                # an IPv4 literal in brackets is a malformed IPv6 host, whatever the (valid) port
+                assertRegex("malformed IPv6", r.desc, sprintf("%s: exact malformed-IPv6 error", url));
+            } else if (url =~ /:(0|[7-9]\d{4}|\d{6,})$/) {
+                # only ports that cannot be valid: 0, 70000-99999, or 6+ digits (> 65535); a random
+                # listener port in 65000-65535 is in range and must not be taken for a range error
                 assertRegex("port out of range", r.desc, sprintf("%s: exact port-range error", url));
             }
             assertEq(0, h.A, sprintf("%s: did not hit A", url));
@@ -524,15 +544,18 @@ hash<auto> sub tryConnect(string url, *hash<AmqpSslOptions> ssl) {
             assertRegex("non-ASCII byte in host", r.desc, sprintf("%s: exact non-ASCII host error", url));
         }
 
-        # IPv6 link-local zone ID rejected
+        # a zone ID is no part of the address that is connected, so it is refused as the host (also when the
+        # '%' is written as %25)
         foreach string url in (
             "amqp://[fe80::1%eth0]:5672",
             "amqp://[fe80::1%25eth0]:5672",
+            "amqp://[::1%lo0]:5672",
+            "amqp://[::1%25lo0]:5672",
         ) {
             hash<auto> r = p.callFunction("tryConnect", url);
             assertEq("ctor", r.phase, sprintf("%s: IPv6 zone ID rejected at ctor", url));
             assertEq("AMQP-CONNECTION-ERROR", r.err, sprintf("%s: AMQP-CONNECTION-ERROR", url));
-            assertRegex("malformed IPv6", r.desc, sprintf("%s: exact IPv6 error", url));
+            assertRegex("zone ID is not allowed", r.desc, sprintf("%s: exact IPv6 zone-ID error", url));
         }
     }
 
@@ -856,11 +879,23 @@ AmqpConnection sub connectWithReconnect(string url, int max_attempts, *hash<Amqp
             # Deny 127.0.0.1/32 live, then drop the socket
             sm.addNetworkDeniedIPRange("127.0.0.1/32");
             srv.drop();
+            # poll for the refusal event itself: isConnected() goes false before the reconnect loop
+            # checks the policy and pushes NETWORK-ACCESS-DENIED, so waiting on the event is deterministic
+            list<auto> evs = conn.getConnectionEvents();
+            code denied = bool sub () {
+                return exists (select evs, $1.event == "amqp-error" && $1.error =~ /NETWORK-ACCESS-DENIED/)[0];
+            };
+            date deadline = now_us() + 60s;
+            while (!denied() && now_us() < deadline) {
+                usleep(20ms);
+                evs += conn.getConnectionEvents();
+            }
+            # give a second attempt or a second denial event, which must not come, time to arrive
             usleep(300ms);
+            evs += conn.getConnectionEvents();
 
             assertFalse(conn.isConnected(), "connection remains disconnected after policy denial on reconnect");
             assertEq(1, srv.getHits(), "NO reconnect packet reached server after policy denial");
-            list<auto> evs = conn.getConnectionEvents();
             list<auto> deny_evs = select evs, ($1.event == "amqp-error" && $1.error =~ /NETWORK-ACCESS-DENIED/);
             assertEq(1, deny_evs.size(), "exact single NETWORK-ACCESS-DENIED event recorded on denied reconnect");
             try { conn.close(); } catch () {}
@@ -963,9 +998,23 @@ AmqpConnection sub connectWithReconnect(string url, int max_attempts, *hash<Amqp
             # Now deny 127.0.0.1/32 and drop: TLS reconnect MUST be blocked
             sm.addNetworkDeniedIPRange("127.0.0.1/32");
             srv.drop();
+            # poll for the refusal event itself, as in case 1 (isConnected() falls before the policy check)
+            list<auto> tls_evs = conn.getConnectionEvents();
+            code tls_denied = bool sub () {
+                return exists (select tls_evs, $1.event == "amqp-error" && $1.error =~ /NETWORK-ACCESS-DENIED/)[0];
+            };
+            deadline = now_us() + 60s;
+            while (!tls_denied() && now_us() < deadline) {
+                usleep(20ms);
+                tls_evs += conn.getConnectionEvents();
+            }
+            # give a second attempt or a second denial event, which must not come, time to arrive
             usleep(300ms);
+            tls_evs += conn.getConnectionEvents();
             assertEq(2, srv.getHits(), "sandboxed TLS reconnect blocked after policy denial");
             assertFalse(conn.isConnected());
+            list<auto> tls_deny_evs = select tls_evs, ($1.event == "amqp-error" && $1.error =~ /NETWORK-ACCESS-DENIED/);
+            assertEq(1, tls_deny_evs.size(), "exact single NETWORK-ACCESS-DENIED event recorded on denied TLS reconnect");
             try { conn.close(); } catch () {}
         }
     }
