@@ -25,6 +25,7 @@ class UrlSandboxHostCheckTest inherits QUnit::Test {
         int portB;
         int portC;
         bool has_ipv6 = False;
+        bool has_hostB = False;
 
         Mutex hit_lock();
         int hitsA = 0;
@@ -71,9 +72,21 @@ class UrlSandboxHostCheckTest inherits QUnit::Test {
         sockA2.listen(16);
         portA2 = sockA2.getSocketInfo().port;
 
-        sockB.bindINET("127.0.0.2", "0", True, AF_INET);
-        sockB.listen(16);
-        portB = sockB.getSocketInfo().port;
+        # 127.0.0.2 is a second loopback address configured by default on Linux but not on macOS;
+        # mirror the ::1 handling below. When it cannot be bound, fall back to a 127.0.0.1 port so
+        # denied-host URLs (amqp://127.0.0.2:<port>) still pass the constructor's port check and are
+        # refused by the sandbox at connect time (no case connects to or accepts on host B).
+        try {
+            sockB.bindINET("127.0.0.2", "0", True, AF_INET);
+            sockB.listen(16);
+            portB = sockB.getSocketInfo().port;
+            has_hostB = True;
+        } catch (hash<ExceptionInfo> ex) {
+            has_hostB = False;
+            sockB.bindINET("127.0.0.1", "0", True, AF_INET);
+            sockB.listen(16);
+            portB = sockB.getSocketInfo().port;
+        }
 
         try {
             sockC.bindINET("::1", "0", True, AF_INET6);
@@ -88,8 +101,10 @@ class UrlSandboxHostCheckTest inherits QUnit::Test {
         background acceptLoop(sockA, "A");
         listener_counter.inc();
         background acceptLoop(sockA2, "A2");
-        listener_counter.inc();
-        background acceptLoop(sockB, "B");
+        if (has_hostB) {
+            listener_counter.inc();
+            background acceptLoop(sockB, "B");
+        }
         if (has_ipv6) {
             listener_counter.inc();
             background acceptLoop(sockC, "C");
